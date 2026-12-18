@@ -3,8 +3,11 @@
 On-device Android video and audio downloader powered by `yt-dlp` and `FFmpeg`. Share a link from any app or paste URLs directly to download video, audio, playlists, and channels straight to your Android Movies and Music folders.
 
 <p align="center">
+  <a href="https://github.com/YinXuanYX/StreamDropMobile/releases/latest/download/StreamDroplet-arm64-v8a.apk">
+    <img src="https://img.shields.io/badge/Download%20APK-Android%2010%2B%20(arm64)-2ea44f?style=for-the-badge&logo=android&logoColor=white" alt="Direct download StreamDroplet APK for Android 10+">
+  </a>
   <a href="https://github.com/YinXuanYX/StreamDropMobile/releases/latest">
-    <img src="https://img.shields.io/github/v/release/YinXuanYX/StreamDropMobile?display_name=tag&label=Download%20APK&style=for-the-badge" alt="Download latest APK">
+    <img src="https://img.shields.io/github/v/release/YinXuanYX/StreamDropMobile?display_name=tag&label=Release&style=for-the-badge" alt="Latest GitHub release">
   </a>
   <a href="https://github.com/YinXuanYX/StreamDropMobile/actions/workflows/ci.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/YinXuanYX/StreamDropMobile/ci.yml?branch=main&label=CI&style=for-the-badge" alt="CI status">
@@ -16,18 +19,16 @@ On-device Android video and audio downloader powered by `yt-dlp` and `FFmpeg`. S
 
 ## Download and install
 
-Grab the signed APK from the [latest GitHub Release](https://github.com/YinXuanYX/StreamDropMobile/releases/latest).
+Tap below to download the signed APK straight to your phone.
 
-| APK file | Best for | Approximate size |
-| --- | --- | --- |
-| `StreamDroplet-*-arm64-v8a.apk` | Most Android 10+ phones (recommended) | ~83 MB |
-| `StreamDroplet-*-universal.apk` | Older 32-bit ARM, x86, or x86_64 devices | ~221 MB |
-| `SHA256SUMS.txt` | Optional checksum verification | < 1 KB |
+- **[Download StreamDroplet APK (Android 10+, arm64-v8a, ~83 MB)](https://github.com/YinXuanYX/StreamDropMobile/releases/latest/download/StreamDroplet-arm64-v8a.apk).** Recommended for most modern Android phones.
+- **[Download Universal APK (all ABIs, ~221 MB)](https://github.com/YinXuanYX/StreamDropMobile/releases/latest/download/StreamDroplet-universal.apk).** For older 32-bit ARM, x86, or x86_64 devices.
+- **[All releases and SHA-256 checksums](https://github.com/YinXuanYX/StreamDropMobile/releases/latest)**
 
 **Install on Android 10 (API 29) or newer**
 
-1. Download `StreamDroplet-*-arm64-v8a.apk` from the [Releases page](https://github.com/YinXuanYX/StreamDropMobile/releases/latest).
-2. Tap the downloaded APK in your browser or file manager.
+1. Tap the download link above on your phone.
+2. Open the downloaded `.apk` from your browser downloads or file manager.
 3. Allow **Install unknown apps** when Android prompts you.
 4. Open StreamDroplet, or tap **Share** in YouTube, TikTok, SoundCloud, or your browser and choose **StreamDroplet**.
 

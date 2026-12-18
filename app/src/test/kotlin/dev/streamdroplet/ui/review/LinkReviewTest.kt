@@ -9,7 +9,6 @@ import dev.streamdroplet.domain.VideoContainer
 import dev.streamdroplet.domain.VideoQuality
 import dev.streamdroplet.ui.home.HomeMessage
 import dev.streamdroplet.ui.home.HomeViewModel
-import java.io.File
 import dev.streamdroplet.domain.DownloadDefaults
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -44,7 +43,9 @@ class LinkReviewTest {
 
     @Test
     fun pasteAndContinueReviewTheSixLineFixtureInOrder() {
-        val batch = File("../tools/proof/batch-6-lines.txt").readText()
+        val batch = checkNotNull(javaClass.getResourceAsStream("/fixtures/batch-6-lines.txt")) {
+            "Missing test fixture /fixtures/batch-6-lines.txt"
+        }.bufferedReader().use { it.readText() }
         home.onPasted(batch)
         home.onContinue()
         assertNull(home.draft)

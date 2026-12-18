@@ -25,7 +25,13 @@ import org.junit.rules.TemporaryFolder
 class BatchQueueTest {
     @get:Rule val temp = TemporaryFolder()
 
-    private val batch = LinkReviewState(Links.parse(File("../tools/proof/batch-6-lines.txt").readText()))
+    private val batch = LinkReviewState(
+        Links.parse(
+            checkNotNull(javaClass.getResourceAsStream("/fixtures/batch-6-lines.txt")) {
+                "Missing test fixture /fixtures/batch-6-lines.txt"
+            }.bufferedReader().use { it.readText() }
+        )
+    )
     private val queue = TestQueue()
 
     @Test
