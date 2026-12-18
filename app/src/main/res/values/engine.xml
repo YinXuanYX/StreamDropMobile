@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="engine_waiting">Will update when downloads finish</string>
+    <string name="engine_use_previous">Use previous version (%1$s)</string>
+    <string name="engine_switching">Switching versions…</string>
+    <string name="engine_rolled_back">Switched to %1$s</string>
+    <string name="engine_rollback_failed">Couldn’t switch versions. Kept %1$s.</string>
+</resources>

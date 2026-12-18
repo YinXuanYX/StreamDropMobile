@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="playlist_group_title">Playlist</string>
+    <string name="playlist_review_title">Playlist review</string>
+    <string name="playlist_review_failed">Couldn’t load this playlist.</string>
+    <plurals name="playlist_review_loaded">
+        <item quantity="one">%d item loaded</item>
+        <item quantity="other">%d items loaded</item>
+    </plurals>
+    <string name="playlist_review_sizes">Sizes appear as each item downloads.</string>
+    <string name="playlist_review_select_all">Select all</string>
+    <string name="playlist_review_load_more">Load more</string>
+    <string name="playlist_review_load_more_failed">Couldn’t load more items.</string>
+    <string name="playlist_review_retry">Try again</string>
+    <string name="playlist_review_nested">Playlist</string>
+    <string name="playlist_review_unavailable">Unavailable</string>
+    <string name="playlist_review_untitled">Item %1$d</string>
+    <string name="playlist_review_empty">This playlist has no items to download.</string>
+    <string name="playlist_review_download">Download %1$d</string>
+    <string name="playlist_review_enqueue_failed">Couldn’t add items. Try again.</string>
+    <string name="playlist_review_start_failed">Items added. Downloads couldn’t start.</string>
+    <string name="playlist_review_choose">Choose items</string>
+</resources>

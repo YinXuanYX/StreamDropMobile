@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="link_review_title">Link review</string>
+    <string name="link_review_repeat">Repeat of line %1$d. Skipped.</string>
+    <string name="link_review_not_a_link">Not a link. Skipped.</string>
+    <string name="link_review_playlist">Playlist link. Open it on its own to choose items.</string>
+    <string name="link_review_remove">Remove %1$s</string>
+    <string name="link_review_quality">Quality</string>
+    <string name="link_review_bitrate">Bitrate</string>
+    <string name="link_review_best">Best</string>
+    <string name="link_review_resolution">%1$dp</string>
+    <plurals name="link_review_playlists">
+        <item quantity="one">%d playlist link</item>
+        <item quantity="other">%d playlist links</item>
+    </plurals>
+    <string name="batch_add">Add %1$d to downloads</string>
+    <string name="batch_already_active">Already in downloads.</string>
+    <string name="batch_enqueue_failed">Couldn’t add links. Try again.</string>
+    <string name="batch_start_failed">Links added. Downloads couldn’t start.</string>
+    <string name="batch_start">Start downloads</string>
+    <string name="batch_first_item">Saved the first item of a playlist.</string>
+    <string name="batch_title">Links</string>
+    <string name="batch_saved">%1$d of %2$d saved</string>
+    <string name="batch_expand">Expand group</string>
+    <string name="batch_collapse">Collapse group</string>
+</resources>

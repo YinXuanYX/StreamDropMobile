@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="failure_bot_check">Couldn’t download. Sign in to YouTube and try again.</string>
+    <string name="failure_age">This video is age-restricted. Sign in to YouTube and try again.</string>
+    <string name="failure_private">This video is private.</string>
+    <string name="failure_members_only">This video is for channel members only.</string>
+    <string name="failure_session_expired">Your YouTube sign-in expired.</string>
+    <string name="failure_login_required">This site needs you to sign in. StreamDroplet supports YouTube sign-in only.</string>
+    <string name="failure_live">This is a live stream. StreamDroplet can’t save live streams yet.</string>
+    <string name="failure_upcoming">This video hasn’t started yet. Try again after it starts.</string>
+    <string name="failure_geo">This video isn’t available in your region.</string>
+    <string name="failure_rate_limit">The site is limiting downloads right now. Try again later.</string>
+    <string name="failure_removed">This video isn’t available. It may have been removed.</string>
+    <string name="failure_drm">This video is copy-protected and can’t be saved.</string>
+    <string name="failure_unsupported">This link isn’t supported.</string>
+    <string name="failure_extractor">Couldn’t read this video. Updating the engine usually fixes this.</string>
+    <string name="failure_format_unavailable">That quality isn’t available anymore.</string>
+    <string name="failure_network">Couldn’t connect. StreamDroplet will retry when you’re back online.</string>
+    <string name="failure_network_analysis">You’re offline. Reconnect to check this link.</string>
+    <string name="failure_no_space">Not enough storage. Free up space and try again.</string>
+    <string name="failure_conversion">Couldn’t convert the file.</string>
+    <string name="failure_engine_unavailable">The download engine didn’t start.</string>
+    <string name="failure_unknown">Couldn’t download.</string>
+
+    <string name="action_sign_in">Sign in to YouTube</string>
+    <string name="action_sign_in_again">Sign in again</string>
+    <string name="action_update_engine">Update engine</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_choose_quality">Choose quality</string>
+    <string name="action_edit_link">Edit link</string>
+
+    <string name="job_menu">More actions</string>
+    <string name="job_details">Details</string>
+    <string name="details_title">Details</string>
+    <string name="details_empty">No engine output was recorded.</string>
+    <string name="details_copy">Copy redacted log</string>
+    <string name="details_copied">Copied</string>
+    <string name="details_close">Close</string>
+    <string name="retry_already_queued">This download is already in the queue.</string>
+</resources>
