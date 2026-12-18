@@ -1,0 +1,47 @@
+{
+  "id": "BigBuckBunny_124",
+  "extractor_key": "ArchiveOrg",
+  "title": "Big Buck Bunny",
+  "duration": 596.46,
+  "webpage_url": "https://archive.org/details/BigBuckBunny_124",
+  "_type": "video",
+  "formats": [
+    {
+      "format_id": "0",
+      "ext": "ogv",
+      "width": 533,
+      "height": 300,
+      "filesize": 46935223,
+      "protocol": "https",
+      "dynamic_range": "SDR",
+      "format_note": "derivative",
+      "audio_ext": "none",
+      "video_ext": "ogv"
+    },
+    {
+      "format_id": "1",
+      "format": "h.264",
+      "ext": "mp4",
+      "width": 640,
+      "height": 360,
+      "filesize": 61878609,
+      "protocol": "https",
+      "dynamic_range": "SDR",
+      "format_note": "derivative",
+      "audio_ext": "none",
+      "video_ext": "mp4"
+    },
+    {
+      "format_id": "2",
+      "ext": "avi",
+      "width": 1280,
+      "height": 720,
+      "filesize": 332243668,
+      "protocol": "https",
+      "dynamic_range": "SDR",
+      "format_note": "derivative",
+      "audio_ext": "none",
+      "video_ext": "avi"
+    }
+  ]
+}

@@ -1,0 +1,80 @@
+{
+  "id": "7106594312292453675",
+  "extractor_key": "TikTok",
+  "title": "how many frogs did you find? 🐸 check out tiktok’s #Minecraft communit...",
+  "uploader": "tiktok",
+  "duration": 24,
+  "webpage_url": "https://www.tiktok.com/@tiktok/video/7106594312292453675",
+  "_type": "video",
+  "formats": [
+    {
+      "format_id": "audio",
+      "ext": "mp4",
+      "vcodec": "none",
+      "acodec": "mp4",
+      "protocol": "https",
+      "audio_ext": "mp4",
+      "video_ext": "none"
+    },
+    {
+      "format_id": "h264_540p_547575-0",
+      "ext": "mp4",
+      "vcodec": "h264",
+      "acodec": "aac",
+      "width": 576,
+      "height": 1024,
+      "tbr": 547,
+      "filesize": 1681331,
+      "protocol": "https",
+      "dynamic_range": "SDR"
+    },
+    {
+      "format_id": "h264_540p_1071120-0",
+      "ext": "mp4",
+      "vcodec": "h264",
+      "acodec": "aac",
+      "width": 576,
+      "height": 1024,
+      "tbr": 1071,
+      "filesize": 3288875,
+      "protocol": "https",
+      "dynamic_range": "SDR"
+    },
+    {
+      "format_id": "bytevc1_540p_555965-0",
+      "ext": "mp4",
+      "vcodec": "h265",
+      "acodec": "aac",
+      "width": 576,
+      "height": 1024,
+      "tbr": 555,
+      "filesize": 1707091,
+      "protocol": "https",
+      "dynamic_range": "SDR"
+    },
+    {
+      "format_id": "bytevc1_720p_640712-0",
+      "ext": "mp4",
+      "vcodec": "h265",
+      "acodec": "aac",
+      "width": 720,
+      "height": 1280,
+      "tbr": 640,
+      "filesize": 1967308,
+      "protocol": "https",
+      "dynamic_range": "SDR"
+    },
+    {
+      "format_id": "bytevc1_1080p_1094429-0",
+      "ext": "mp4",
+      "vcodec": "h265",
+      "acodec": "aac",
+      "width": 1080,
+      "height": 1920,
+      "tbr": 1094,
+      "filesize": 3360445,
+      "protocol": "https",
+      "dynamic_range": "SDR"
+    }
+  ]
+}

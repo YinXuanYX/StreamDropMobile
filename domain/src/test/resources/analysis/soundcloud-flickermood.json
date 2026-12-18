@@ -1,0 +1,32 @@
+{
+  "id": "293",
+  "extractor_key": "Soundcloud",
+  "title": "Flickermood",
+  "uploader": "Forss",
+  "duration": 213.886,
+  "thumbnail": "https://i1.sndcdn.com/artworks-000067273316-smsiqx-original.jpg",
+  "webpage_url": "https://soundcloud.com/forss/flickermood",
+  "_type": "video",
+  "formats": [
+    {
+      "format_id": "hls_aac_96k",
+      "ext": "m4a",
+      "vcodec": "none",
+      "acodec": "mp4a.40.2",
+      "tbr": 96,
+      "abr": 96,
+      "filesize_approx": 2566632,
+      "protocol": "m3u8_native"
+    },
+    {
+      "format_id": "hls_aac_160k",
+      "ext": "m4a",
+      "vcodec": "none",
+      "acodec": "mp4a.40.2",
+      "tbr": 160,
+      "abr": 160,
+      "filesize_approx": 4277720,
+      "protocol": "m3u8_native"
+    }
+  ]
+}
