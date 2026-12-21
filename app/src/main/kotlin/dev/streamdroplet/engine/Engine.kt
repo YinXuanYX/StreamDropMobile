@@ -269,12 +269,16 @@ internal class Engine private constructor(private val context: Context) {
         File("/sdcard/Android/data/${context.packageName}/files")
     ).flatMap { listOf(it.path, it.canonicalPath) }.distinct()
 
-    suspend fun download(spec: DownloadSpec, onLine: (String) -> Unit): EngineExit = withContext(Dispatchers.IO) {
+    suspend fun download(
+        spec: DownloadSpec,
+        onFallback: (suspend () -> Boolean)? = null,
+        onLine: (String) -> Unit
+    ): EngineExit = withContext(Dispatchers.IO) {
         val version = start()
         val sessionRevision = currentSessionRevision()
         sessions.withAttemptCookies { cookies ->
             val argv = cookies?.let { Argv.cookies(it.path) + spec.argv } ?: spec.argv
-            runDownload(spec, argv, version, sessionRevision, onLine)
+            runDownload(spec, argv, version, sessionRevision, onFallback, onLine)
         }
     }
 
@@ -283,6 +287,7 @@ internal class Engine private constructor(private val context: Context) {
         argv: List<String>,
         version: EngineVersion,
         sessionRevision: Long,
+        onFallback: (suspend () -> Boolean)?,
         onLine: (String) -> Unit
     ): EngineExit = withContext(Dispatchers.IO) {
         val key = cacheKey(spec.url, sessionRevision)
@@ -336,63 +341,76 @@ internal class Engine private constructor(private val context: Context) {
 
             writeLog(Argv.formatArgvLogLine(argv + spec.url, roots))
             val request = spec.request
-            var cached = extractionCache.get(key, version) ?: if (request != null && extractYoutubeVideoId(spec.url) != null) {
-                fastYoutube.extract(spec.url)?.copy(sourceKey = key)?.also { extractionCache.put(it) }
-            } else null
-            val initialCached = cached
-            if (initialCached != null && request != null) {
-                suspend fun resolvePlanOrProbe(entry: CachedExtraction): FastPlan? {
-                    resolveFastPlan(request, entry)?.let { return it }
-                    val probed = fastDownloader.resolveUnknownLengths(request, entry)
-                    if (probed === entry) return null
-                    cached = probed
-                    synchronized(extractionCache) {
-                        if (extractionCache.get(key) === entry) extractionCache.put(probed)
-                    }
-                    return resolveFastPlan(request, probed)
-                }
-
-                val plan = resolvePlanOrProbe(initialCached)
-                if (plan != null) {
-                    val stdout = StringBuilder()
-                    val onForbiddenRefresh: (suspend () -> FastPlan?)? =
-                        if (initialCached.engineVersion == null && extractYoutubeVideoId(spec.url) != null) {
-                            {
-                                val refreshed = fastYoutube.extract(spec.url, refreshVisitor = true)
-                                    ?.copy(sourceKey = key)
-                                if (refreshed != null) {
-                                    cached = refreshed
-                                    synchronized(extractionCache) {
-                                        if (cachedSessionRevision == sessionRevision) extractionCache.put(refreshed)
-                                    }
-                                    resolvePlanOrProbe(refreshed)
-                                } else {
-                                    null
+            var cached = extractionCache.get(key, version)
+            if (request != null) {
+                val stdout = StringBuilder()
+                var fastSucceeded = false
+                try {
+                    runCancellableUnderReadLock(lock, activeFastJobs, spec.processId) {
+                        var entry = cached
+                        if (entry == null && extractYoutubeVideoId(spec.url) != null) {
+                            entry = fastYoutube.extract(spec.url)?.copy(sourceKey = key)?.also {
+                                synchronized(extractionCache) {
+                                    if (cachedSessionRevision == sessionRevision) extractionCache.put(it)
                                 }
                             }
-                        } else null
-                    try {
-                        runCancellableUnderReadLock(lock, activeFastJobs, spec.processId) {
-                            fastDownloader.download(plan, spec, onForbiddenRefresh = onForbiddenRefresh) { line ->
-                                stdout.appendLine(line)
-                                writeLog(Argv.redact(line, roots))
-                                onLine(line)
+                        }
+                        if (entry != null) {
+                            cached = entry
+                            suspend fun resolvePlanOrProbe(current: CachedExtraction): FastPlan? {
+                                resolveFastPlan(request, current)?.let { return it }
+                                val probed = fastDownloader.resolveUnknownLengths(request, current)
+                                if (probed === current) return null
+                                cached = probed
+                                synchronized(extractionCache) {
+                                    if (extractionCache.get(key) === current) extractionCache.put(probed)
+                                }
+                                return resolveFastPlan(request, probed)
+                            }
+
+                            val plan = resolvePlanOrProbe(entry)
+                            if (plan != null) {
+                                val onForbiddenRefresh: (suspend () -> FastPlan?)? =
+                                    if (entry.engineVersion == null && extractYoutubeVideoId(spec.url) != null) {
+                                        {
+                                            val refreshed = fastYoutube.extract(spec.url, refreshVisitor = true)
+                                                ?.copy(sourceKey = key)
+                                            if (refreshed != null) {
+                                                cached = refreshed
+                                                synchronized(extractionCache) {
+                                                    if (cachedSessionRevision == sessionRevision) extractionCache.put(refreshed)
+                                                }
+                                                resolvePlanOrProbe(refreshed)
+                                            } else {
+                                                null
+                                            }
+                                        }
+                                    } else null
+                                fastDownloader.download(plan, spec, onForbiddenRefresh = onForbiddenRefresh) { line ->
+                                    stdout.appendLine(line)
+                                    writeLog(Argv.redact(line, roots))
+                                    onLine(line)
+                                }
+                                fastSucceeded = true
                             }
                         }
-                        return@use EngineExit(0, stdout.toString(), "")
-                    } catch (error: CancellationException) {
-                        if (coroutineContext.isActive) return@use EngineExit(-1, stdout.toString(), "", canceled = true)
-                        throw error
-                    } catch (error: Exception) {
-                        ensureActive()
-                        val reason = if (error is FastFallbackException) "${error.javaClass.simpleName}(${error.message})" else error.javaClass.simpleName
-                        Log.i("StreamDroplet", "fast download fallback: $reason")
-                        synchronized(extractionCache) {
-                            if (extractionCache.get(key) === cached) extractionCache.invalidate(key)
-                        }
-                        File(spec.workDir, "tmp/sd-fast").deleteRecursively()
-                        File(spec.workDir, "outputs.txt").delete()
-                        File(spec.workDir, "playlist-index.txt").delete()
+                    }
+                    if (fastSucceeded) return@use EngineExit(0, stdout.toString(), "")
+                } catch (error: CancellationException) {
+                    if (coroutineContext.isActive) return@use EngineExit(-1, stdout.toString(), "", canceled = true)
+                    throw error
+                } catch (error: Exception) {
+                    ensureActive()
+                    val reason = if (error is FastFallbackException) "${error.javaClass.simpleName}(${error.message})" else error.javaClass.simpleName
+                    Log.i("StreamDroplet", "fast download fallback: $reason")
+                    synchronized(extractionCache) {
+                        if (extractionCache.get(key) === cached) extractionCache.invalidate(key)
+                    }
+                    File(spec.workDir, "tmp/sd-fast").deleteRecursively()
+                    File(spec.workDir, "outputs.txt").delete()
+                    File(spec.workDir, "playlist-index.txt").delete()
+                    if (onFallback != null && !onFallback()) {
+                        return@use EngineExit(-1, stdout.toString(), "", canceled = true)
                     }
                 }
             }

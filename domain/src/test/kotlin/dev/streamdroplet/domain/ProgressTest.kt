@@ -148,6 +148,21 @@ class ProgressTest {
     }
 
     @Test
+    fun resetClearsPriorAttemptProgressForFallbackTransfer() {
+        val aggregator = ProgressAggregator(expectedTotalBytes = 1000)
+        val completed = aggregator.onLine(download(1000, total = 1000, speed = 500.0))
+        assertEquals(1f, checkNotNull(completed.fraction), 0f)
+
+        val reset = aggregator.reset()
+        assertEquals(TransferProgress(bytesTotal = 1000), reset)
+        assertTrue(reset.indeterminate)
+
+        val restarted = aggregator.onLine(download(200, total = 1000, speed = 250.0))
+        assertEquals(200L, restarted.bytesDone)
+        assertEquals(0.2f, checkNotNull(restarted.fraction), 0.0001f)
+    }
+
+    @Test
     fun formatsSpeed() {
         assertEquals("3.2 MB/s", Progress.formatSpeed(3_200_000.0))
         assertEquals("1.0 MB/s", Progress.formatSpeed(1_000_000.0))

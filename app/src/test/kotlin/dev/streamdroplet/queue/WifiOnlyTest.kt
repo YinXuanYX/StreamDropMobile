@@ -61,4 +61,13 @@ class WifiOnlyTest {
         assertEquals(NetworkType.UNMETERED, QueueKickWorker.networkType(wifiOnly = true))
         assertEquals(NetworkType.CONNECTED, QueueKickWorker.networkType(wifiOnly = false))
     }
+
+    @Test
+    fun fallbackFromProcessingRestoresWifiOnlyEnforcement() {
+        assertFalse(pausesForWifi(JobStage.PROCESSING, wifiOnly = true, mobile))
+        val returned = checkNotNull(Jobs.next(JobStage.PROCESSING, JobEvent.FALLBACK_TRANSFER))
+        assertEquals(JobStage.FETCHING, returned)
+        assertTrue(pausesForWifi(returned, wifiOnly = true, mobile))
+        assertEquals(JobStage.WAITING_FOR_NETWORK, Jobs.next(returned, Interruption.WIFI_LOST.event))
+    }
 }
