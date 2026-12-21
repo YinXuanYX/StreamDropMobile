@@ -11,11 +11,15 @@ import dev.streamdroplet.domain.ProgressLine
 import dev.streamdroplet.domain.StreamPick
 import dev.streamdroplet.domain.VideoContainer
 import dev.streamdroplet.domain.VideoQuality
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -23,6 +27,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
@@ -31,13 +36,18 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.Cookie
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -111,7 +121,7 @@ class FastDownloaderTest {
 
     @Test fun mp4RequiresCompatibleCodecsOrExplicitAudioConversion() {
         for (codec in listOf("AVC1.42", "h264", "HEV1", "hvc1", "h265", "hevc", "bytevc1", "vp9", "VP09", "av01")) {
-            val plan = requireNotNull(resolveFastPlan(request, cached(video.copy(vcodec = codec), audio)))
+            val plan = requireNotNull(resolveFastPlan(request, cached(video.copy(vcodec = codec), audio)) as? FastPlan.Video)
             assertFalse(plan.encodeAudioToAac)
             assertEquals(audio, plan.audio)
         }
@@ -119,7 +129,7 @@ class FastDownloaderTest {
         val opus = cached(video, audio.copy(acodec = "opus"))
         assertNull(resolveFastPlan(request, opus))
         val convert = request.copy(streams = StreamPick("137", "140", true))
-        assertTrue(requireNotNull(resolveFastPlan(convert, opus)).encodeAudioToAac)
+        assertTrue(requireNotNull(resolveFastPlan(convert, opus) as? FastPlan.Video).encodeAudioToAac)
         val progressive = request.copy(streams = StreamPick("137", null, false))
         assertNotNull(resolveFastPlan(progressive, cached(video.copy(acodec = "aac"))))
         assertNull(resolveFastPlan(progressive, cached(video.copy(acodec = "opus"))))
@@ -138,9 +148,9 @@ class FastDownloaderTest {
 
     @Test fun batchSelectionUsesExactThenLowerThenDefaultQuality() {
         val entry = cached(video, audio, video.copy(formatId = "136"))
-        fun select(quality: VideoQuality) = resolveFastPlan(
+        fun select(quality: VideoQuality) = (resolveFastPlan(
             request.copy(streams = null, output = output.copy(quality = quality)), entry
-        )?.video?.formatId
+        ) as? FastPlan.Video)?.video?.formatId
         assertEquals("136", select(VideoQuality.P720))
         assertEquals("137", select(VideoQuality.P1440))
         assertEquals("137", select(VideoQuality.P360))
@@ -150,7 +160,10 @@ class FastDownloaderTest {
     @Test fun unsupportedRequestsAndMissingStreamsFallBack() {
         val entry = cached(video, audio)
         assertNull(resolveFastPlan(request.copy(embedCover = true), entry))
-        assertNull(resolveFastPlan(request.copy(output = OutputChoice.Audio(AudioFormat.MP3, 192)), entry))
+        assertNotNull(resolveFastPlan(request.copy(output = OutputChoice.Audio(AudioFormat.MP3, 192)), entry) as? FastPlan.Audio)
+        assertNull(resolveFastPlan(request.copy(output = OutputChoice.Audio(AudioFormat.MP3, null)), entry))
+        assertNull(resolveFastPlan(request.copy(output = OutputChoice.Audio(AudioFormat.FLAC, 320)), entry))
+        assertNull(resolveFastPlan(request.copy(output = OutputChoice.Audio(AudioFormat.MP3, 192), streams = StreamPick("137", null, false)), entry))
         assertNull(resolveFastPlan(request.copy(streams = StreamPick(null, "140", false)), entry))
         assertNull(resolveFastPlan(request, cached(video)))
         assertNull(resolveFastPlan(request, cached(audio)))
@@ -159,6 +172,264 @@ class FastDownloaderTest {
         assertNull(resolveFastPlan(request, cached(video.copy(isDirectHttp = false), audio)))
         assertNull(resolveFastPlan(request, cached(video, audio.copy(url = "file:///private"))))
         assertNull(resolveFastPlan(request, cached(video.copy(url = "https://"), audio)))
+    }
+
+    @Test fun audioPlanEnforcesFormatBitrateCodecAndCoverRules() {
+        val thumb = "https://cdn.test/thumb.jpg"
+        val infoWithThumb = info.copy(thumbnailUrl = thumb)
+        val opusAudio = DirectStream("251", "https://cdn.test/opus", "webm", null, "opus", 88L, emptyMap(), true)
+        fun entry(vararg streams: DirectStream, thumbnailUrl: String? = thumb) = CachedExtraction(
+            "clip", request.source.input, null, 0, Long.MAX_VALUE, infoWithThumb.copy(thumbnailUrl = thumbnailUrl),
+            streams.associateBy { it.formatId }, null
+        )
+        fun audioReq(
+            format: AudioFormat,
+            bitrateKbps: Int?,
+            audioId: String = "140",
+            embedCover: Boolean = false
+        ) = request.copy(
+            output = OutputChoice.Audio(format, bitrateKbps),
+            streams = StreamPick(null, audioId, false),
+            embedCover = embedCover
+        )
+
+        for (aacCodec in listOf("mp4a.40.2", "aac", "MP4A.40.5", "AAC")) {
+            val plan = resolveFastPlan(audioReq(AudioFormat.M4A, null), entry(audio.copy(acodec = aacCodec))) as? FastPlan.Audio
+            assertNotNull("Expected M4A original eligible for $aacCodec", plan)
+            assertNull(plan!!.coverUrl)
+        }
+        for (badCodec in listOf("opus", "vorbis", null)) {
+            assertNull(
+                "Expected M4A original fallback for $badCodec",
+                resolveFastPlan(audioReq(AudioFormat.M4A, null), entry(audio.copy(acodec = badCodec)))
+            )
+        }
+        assertNotNull(resolveFastPlan(audioReq(AudioFormat.M4A, 192), entry(audio)) as? FastPlan.Audio)
+        assertNotNull(resolveFastPlan(audioReq(AudioFormat.M4A, 192, audioId = "251"), entry(opusAudio)) as? FastPlan.Audio)
+        assertNull(resolveFastPlan(audioReq(AudioFormat.M4A, 0), entry(audio)))
+
+        assertNotNull(resolveFastPlan(audioReq(AudioFormat.MP3, 320), entry(audio)) as? FastPlan.Audio)
+        assertNull(resolveFastPlan(audioReq(AudioFormat.MP3, null), entry(audio)))
+        assertNull(resolveFastPlan(audioReq(AudioFormat.MP3, 0), entry(audio)))
+
+        assertNotNull(resolveFastPlan(audioReq(AudioFormat.FLAC, null), entry(audio)) as? FastPlan.Audio)
+        assertNull(resolveFastPlan(audioReq(AudioFormat.FLAC, 320), entry(audio)))
+        assertNotNull(resolveFastPlan(audioReq(AudioFormat.WAV, null), entry(audio)) as? FastPlan.Audio)
+        assertNull(resolveFastPlan(audioReq(AudioFormat.WAV, 128), entry(audio)))
+        assertNotNull(resolveFastPlan(audioReq(AudioFormat.OPUS, null, audioId = "251"), entry(opusAudio)) as? FastPlan.Audio)
+        assertNull(resolveFastPlan(audioReq(AudioFormat.OPUS, 128, audioId = "251"), entry(opusAudio)))
+
+        for ((format, kbps) in listOf(AudioFormat.M4A to null, AudioFormat.M4A to 192, AudioFormat.MP3 to 320, AudioFormat.FLAC to null)) {
+            val withCover = resolveFastPlan(audioReq(format, kbps, embedCover = true), entry(audio)) as? FastPlan.Audio
+            assertEquals("Expected thumbnail coverUrl for $format/$kbps", thumb, withCover?.coverUrl)
+            for (badThumb in listOf(null, "", "   ", "file:///thumb.jpg", "https://")) {
+                assertNull(
+                    "Expected fallback when embedCover=true and thumbnail=$badThumb for $format",
+                    resolveFastPlan(audioReq(format, kbps, embedCover = true), entry(audio, thumbnailUrl = badThumb))
+                )
+            }
+            val withoutCover = resolveFastPlan(audioReq(format, kbps, embedCover = false), entry(audio, thumbnailUrl = null)) as? FastPlan.Audio
+            assertNotNull(withoutCover)
+            assertNull(withoutCover!!.coverUrl)
+        }
+        // OPUS + embedCover falls back (Ogg Opus cover embedding needs mutagen in yt-dlp)
+        assertNull(resolveFastPlan(audioReq(AudioFormat.OPUS, null, audioId = "251", embedCover = true), entry(opusAudio)))
+        val wavWithCoverFlag = resolveFastPlan(audioReq(AudioFormat.WAV, null, embedCover = true), entry(audio, thumbnailUrl = null)) as? FastPlan.Audio
+        assertNotNull(wavWithCoverFlag)
+        assertNull(wavWithCoverFlag!!.coverUrl)
+        val wavWithThumb = resolveFastPlan(audioReq(AudioFormat.WAV, null, embedCover = true), entry(audio, thumbnailUrl = thumb)) as? FastPlan.Audio
+        assertNotNull(wavWithThumb)
+        assertNull(wavWithThumb!!.coverUrl)
+
+        assertNull(resolveFastPlan(audioReq(AudioFormat.MP3, 192), entry(audio.copy(contentLength = null))))
+        assertNull(resolveFastPlan(audioReq(AudioFormat.MP3, 192), entry(audio.copy(contentLength = 0L))))
+        assertNull(resolveFastPlan(audioReq(AudioFormat.MP3, 192), entry(audio.copy(isDirectHttp = false))))
+        assertNull(resolveFastPlan(audioReq(AudioFormat.MP3, 192), entry(audio.copy(url = "file:///audio.m4a"))))
+    }
+
+    @Test fun audioBatchSelectionMatchesFormatAndBitrate() {
+        val multiInfo = (MediaInfoParser.parse(
+            """{"id":"clip","extractor_key":"Youtube","thumbnail":"https://cdn.test/t.jpg","formats":[
+                {"format_id":"140","ext":"m4a","acodec":"mp4a.40.2","abr":128},
+                {"format_id":"251","ext":"webm","acodec":"opus","abr":160}
+            ]}"""
+        ) as Analysis.Item).info
+        val opusOnlyInfo = (MediaInfoParser.parse(
+            """{"id":"clip","extractor_key":"Youtube","thumbnail":"https://cdn.test/t.jpg","formats":[
+                {"format_id":"251","ext":"webm","acodec":"opus","abr":160}
+            ]}"""
+        ) as Analysis.Item).info
+        val opusStream = DirectStream("251", "https://cdn.test/opus", "webm", null, "opus", 88L, emptyMap(), true)
+        val multiEntry = CachedExtraction(
+            "clip", request.source.input, null, 0, Long.MAX_VALUE, multiInfo,
+            mapOf("140" to audio, "251" to opusStream), null
+        )
+        val opusOnlyEntry = CachedExtraction(
+            "clip", request.source.input, null, 0, Long.MAX_VALUE, opusOnlyInfo,
+            mapOf("251" to opusStream), null
+        )
+
+        fun batchPlan(format: AudioFormat, bitrateKbps: Int?, entry: CachedExtraction = multiEntry, embedCover: Boolean = false) =
+            resolveFastPlan(
+                request.copy(output = OutputChoice.Audio(format, bitrateKbps), streams = null, embedCover = embedCover),
+                entry
+            ) as? FastPlan.Audio
+
+        assertEquals("140", batchPlan(AudioFormat.M4A, null)?.audio?.formatId)
+        assertEquals("251", batchPlan(AudioFormat.M4A, 192)?.audio?.formatId)
+        assertEquals("251", batchPlan(AudioFormat.M4A, 320)?.audio?.formatId)
+        assertEquals("251", batchPlan(AudioFormat.MP3, 320)?.audio?.formatId)
+        assertEquals("251", batchPlan(AudioFormat.FLAC, null)?.audio?.formatId)
+        assertEquals("251", batchPlan(AudioFormat.WAV, null)?.audio?.formatId)
+        assertEquals("251", batchPlan(AudioFormat.OPUS, null, embedCover = false)?.audio?.formatId)
+        assertEquals("https://cdn.test/t.jpg", batchPlan(AudioFormat.M4A, null, embedCover = true)?.coverUrl)
+
+        assertNull(batchPlan(AudioFormat.M4A, null, entry = opusOnlyEntry))
+        assertEquals("251", batchPlan(AudioFormat.M4A, 192, entry = opusOnlyEntry)?.audio?.formatId)
+    }
+
+    @Test fun audioFfmpegArgsCoverAllFormatsCodecsCoversAndMetadata() {
+        val audioIn = File("a.part")
+        val coverIn = File("cover.img")
+
+        assertEquals(
+            listOf(
+                "libffmpeg.so", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-i", audioIn.path, "-i", coverIn.path,
+                "-map", "0:a:0", "-map", "1:v:0",
+                "-c:a", "copy",
+                "-c:v", "mjpeg", "-disposition:v:0", "attached_pic",
+                "-metadata", "title=My Song", "-metadata", "artist=Creator", "-metadata", "comment=https://site.test",
+                "out.m4a"
+            ),
+            buildFfmpegAudioArgs(
+                "libffmpeg.so", audioIn, coverIn, File("out.m4a"), AudioFormat.M4A, null,
+                "mp4a.40.2", true, "My Song", "Creator", "https://site.test"
+            )
+        )
+        assertEquals(
+            listOf(
+                "libffmpeg.so", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-i", audioIn.path, "-map", "0:a:0", "-c:a", "copy", "out.m4a"
+            ),
+            buildFfmpegAudioArgs(
+                "libffmpeg.so", audioIn, null, File("out.m4a"), AudioFormat.M4A, null,
+                "mp4a.40.2", false, "My Song", "Creator", "https://site.test"
+            )
+        )
+        assertEquals(
+            listOf(
+                "libffmpeg.so", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-i", audioIn.path, "-i", coverIn.path,
+                "-map", "0:a:0", "-map", "1:v:0",
+                "-c:a", "aac", "-b:a", "192k",
+                "-c:v", "mjpeg", "-disposition:v:0", "attached_pic",
+                "-metadata", "title=My Song", "-metadata", "artist=Creator",
+                "out.m4a"
+            ),
+            buildFfmpegAudioArgs(
+                "libffmpeg.so", audioIn, coverIn, File("out.m4a"), AudioFormat.M4A, 192,
+                "opus", true, "My Song", "Creator", null
+            )
+        )
+        assertEquals(
+            listOf(
+                "libffmpeg.so", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-i", audioIn.path, "-i", coverIn.path,
+                "-map", "0:a:0", "-map", "1:v:0",
+                "-c:a", "libmp3lame", "-b:a", "320k", "-id3v2_version", "3",
+                "-c:v", "mjpeg", "-disposition:v:0", "attached_pic",
+                "-metadata", "title=My Song", "-metadata", "artist=Creator", "-metadata", "comment=https://site.test",
+                "out.mp3"
+            ),
+            buildFfmpegAudioArgs(
+                "libffmpeg.so", audioIn, coverIn, File("out.mp3"), AudioFormat.MP3, 320,
+                "opus", true, "My Song", "Creator", "https://site.test"
+            )
+        )
+        assertEquals(
+            listOf(
+                "libffmpeg.so", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-i", audioIn.path, "-map", "0:a:0",
+                "-c:a", "libmp3lame", "-b:a", "128k", "-id3v2_version", "3",
+                "out.mp3"
+            ),
+            buildFfmpegAudioArgs(
+                "libffmpeg.so", audioIn, null, File("out.mp3"), AudioFormat.MP3, 128,
+                "mp4a.40.2", false, "My Song", "Creator", "https://site.test"
+            )
+        )
+        assertEquals(
+            listOf(
+                "libffmpeg.so", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-i", audioIn.path, "-i", coverIn.path,
+                "-map", "0:a:0", "-map", "1:v:0",
+                "-c:a", "flac",
+                "-c:v", "mjpeg", "-disposition:v:0", "attached_pic",
+                "-metadata", "title=My Song",
+                "out.flac"
+            ),
+            buildFfmpegAudioArgs(
+                "libffmpeg.so", audioIn, coverIn, File("out.flac"), AudioFormat.FLAC, null,
+                "opus", true, "My Song", " ", null
+            )
+        )
+        assertEquals(
+            listOf(
+                "libffmpeg.so", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-i", audioIn.path, "-map", "0:a:0", "-c:a", "flac", "out.flac"
+            ),
+            buildFfmpegAudioArgs(
+                "libffmpeg.so", audioIn, null, File("out.flac"), AudioFormat.FLAC, null,
+                "opus", false, "My Song", "Creator", "https://site.test"
+            )
+        )
+        assertEquals(
+            listOf(
+                "libffmpeg.so", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-i", audioIn.path, "-map", "0:a:0", "-c:a", "pcm_s16le",
+                "-metadata", "title=My Song", "-metadata", "artist=Creator", "-metadata", "comment=https://site.test",
+                "out.wav"
+            ),
+            buildFfmpegAudioArgs(
+                "libffmpeg.so", audioIn, null, File("out.wav"), AudioFormat.WAV, null,
+                "mp4a.40.2", true, "My Song", "Creator", "https://site.test"
+            )
+        )
+        assertEquals(
+            listOf(
+                "libffmpeg.so", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-i", audioIn.path, "-map", "0:a:0", "-c:a", "pcm_s16le", "out.wav"
+            ),
+            buildFfmpegAudioArgs(
+                "libffmpeg.so", audioIn, null, File("out.wav"), AudioFormat.WAV, null,
+                "mp4a.40.2", false, "My Song", "Creator", "https://site.test"
+            )
+        )
+        assertEquals(
+            listOf(
+                "libffmpeg.so", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-i", audioIn.path, "-map", "0:a:0", "-c:a", "copy",
+                "-metadata", "title=My Song", "-metadata:s:a:0", "title=My Song",
+                "-metadata", "artist=Creator", "-metadata:s:a:0", "artist=Creator",
+                "-metadata", "comment=https://site.test", "-metadata:s:a:0", "comment=https://site.test",
+                "out.opus"
+            ),
+            buildFfmpegAudioArgs(
+                "libffmpeg.so", audioIn, null, File("out.opus"), AudioFormat.OPUS, null,
+                "OPUS", true, "My Song", "Creator", "https://site.test"
+            )
+        )
+        assertEquals(
+            listOf(
+                "libffmpeg.so", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-i", audioIn.path, "-map", "0:a:0", "-c:a", "libopus", "out.opus"
+            ),
+            buildFfmpegAudioArgs(
+                "libffmpeg.so", audioIn, null, File("out.opus"), AudioFormat.OPUS, null,
+                "mp4a.40.2", false, "My Song", "Creator", "https://site.test"
+            )
+        )
     }
 
     private fun mux(
@@ -202,13 +473,13 @@ class FastDownloaderTest {
 
     private val downloader = FastDownloader("unused", "", OkHttpClient.Builder().retryOnConnectionFailure(false).build())
 
-    private fun plan(server: RangeServer, withAudio: Boolean = false): FastPlan {
+    private fun plan(server: RangeServer, withAudio: Boolean = false): FastPlan.Video {
         val headers = mapOf("rAnGe" to "bytes=0-1", "Accept-encoding" to "gzip", "X-Test" to "private-value")
         fun local(stream: DirectStream) = stream.copy(
             url = "${server.url}/${stream.formatId}?sig=secret",
             contentLength = server.data.getValue(stream.formatId).size.toLong(), headers = headers
         )
-        return FastPlan(output, local(video), audio.takeIf { withAudio }?.let(::local), false, info)
+        return FastPlan.Video(output, local(video), audio.takeIf { withAudio }?.let(::local), false, info)
     }
 
     private fun transfer(server: RangeServer, withAudio: Boolean = false, emit: (String) -> Unit = {}) = runBlocking {
@@ -289,6 +560,7 @@ class FastDownloaderTest {
             RangeServer(mapOf("137" to ByteArray(4096))) { status }.use { server ->
                 val error = assertThrows(FastFallbackException::class.java) { transfer(server) }
                 assertEquals("HTTP $status", error.message)
+                assertEquals(status, error.httpStatus)
                 assertEquals(1, server.requests.size)
             }
         }
@@ -397,7 +669,7 @@ class FastDownloaderTest {
                 cookies = cookies
             )
             val result = runBlocking {
-                withTimeout(5_000) { downloader.transfer(FastPlan(output, stream, null, false, info), temp.root) {} }
+                withTimeout(5_000) { downloader.transfer(FastPlan.Video(output, stream, null, false, info), temp.root) {} }
             }
             assertArrayEquals(bytes, result.first.readBytes())
             val req = server.requests.single()
@@ -454,7 +726,1335 @@ class FastDownloaderTest {
         }
     }
 
+    @Test fun dynamicRangeBisectionStealsSlowInFlightSpanWithoutDoubleCounting() {
+        val total = 4 shl 20
+        val half = 2 shl 20
+        val data = Random(11).nextBytes(total)
+        val slowBytesSent = AtomicLong()
+        val slowFirstAttempt = AtomicBoolean(true)
+
+        FlexibleRangeServer(mapOf("137" to data)) { req ->
+            val start = req.range.first
+            val end = req.range.last
+            if (start == 0 && end == half - 1 && slowFirstAttempt.compareAndSet(true, false)) {
+                req.sendHeaders(206, start, end, total, keepAlive = false)
+                val slice = 16 * 1024
+                var offset = start
+                while (offset <= end) {
+                    val n = minOf(slice, end - offset + 1)
+                    try {
+                        req.output.write(data, offset, n)
+                        req.output.flush()
+                    } catch (_: IOException) {
+                        break
+                    }
+                    offset += n
+                    slowBytesSent.addAndGet(n.toLong())
+                    Thread.sleep(40)
+                }
+                false
+            } else {
+                req.sendFullRange(206, data, start, end, keepAlive = true)
+            }
+        }.use { server ->
+            val events = mutableListOf<ProgressLine.Download>()
+            val workDir = temp.newFolder("bisect")
+            val (picture, _) = runBlocking {
+                withTimeout(15_000) {
+                    FastDownloader("unused", "").transfer(planForUrl("${server.url}/137", total.toLong()), workDir) { line ->
+                        events.add(Progress.parse(line) as ProgressLine.Download)
+                    }
+                }
+            }
+            assertArrayEquals(sha256(data), sha256(picture))
+            val stolen = server.requests.filter { it.range.first in (512 shl 10) until half }
+            assertTrue("Expected a 4 KiB-aligned stolen range from slow chunk 0, got ${server.requests.map { it.range }}",
+                stolen.any { it.range.first % 4096 == 0 })
+            assertTrue("Expected early cancel to stop draining stolen bytes, sent=${slowBytesSent.get()}",
+                slowBytesSent.get() < half)
+            var prev = 0L
+            for (event in events) {
+                val downloaded = requireNotNull(event.downloadedBytes)
+                assertTrue("Progress went backwards: $prev -> $downloaded", downloaded >= prev)
+                assertTrue("Progress exceeded total: $downloaded > $total", downloaded <= total.toLong())
+                prev = downloaded
+            }
+            assertEquals("finished", events.last().status)
+            assertEquals(total.toLong(), events.last().downloadedBytes)
+            val sidecarLines = File(workDir, "stream-137.chunks").readLines().drop(1)
+            assertTrue("Expected bisected byte-range entries in sidecar: $sidecarLines", sidecarLines.any { '-' in it })
+            val beforeResumeReqs = server.requests.size
+            runBlocking {
+                withTimeout(5_000) {
+                    FastDownloader("unused", "").transfer(planForUrl("${server.url}/137", total.toLong()), workDir) {}
+                }
+            }
+            assertEquals(beforeResumeReqs, server.requests.size)
+        }
+    }
+
+    @Test fun stragglerTailHedgingFinishesStalledSmallTailAndCancelsSlowSocket() {
+        val total = 2 shl 20
+        val half = 1 shl 20
+        val stallPoint = 512 shl 10
+        val data = Random(12).nextBytes(total)
+        val firstChunkStalled = AtomicBoolean(true)
+        val slowSocketCancelled = AtomicBoolean(false)
+        val slowCancelledLatch = CountDownLatch(1)
+        val releaseStall = CountDownLatch(1)
+
+        FlexibleRangeServer(mapOf("137" to data)) { req ->
+            val start = req.range.first
+            val end = req.range.last
+            if (start == 0 && end == half - 1 && firstChunkStalled.compareAndSet(true, false)) {
+                req.sendHeaders(206, start, end, total, keepAlive = false)
+                req.output.write(data, 0, stallPoint)
+                req.output.flush()
+                req.socket.soTimeout = 100
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(12)
+                while (System.nanoTime() < deadline && releaseStall.count > 0) {
+                    try {
+                        val b = req.input.read()
+                        if (b == -1) {
+                            slowSocketCancelled.set(true)
+                            slowCancelledLatch.countDown()
+                            break
+                        }
+                    } catch (_: SocketTimeoutException) {
+                    } catch (_: IOException) {
+                        slowSocketCancelled.set(true)
+                        slowCancelledLatch.countDown()
+                        break
+                    }
+                }
+                false
+            } else {
+                req.sendFullRange(206, data, start, end, keepAlive = true)
+            }
+        }.use { server ->
+            val events = mutableListOf<ProgressLine.Download>()
+            val workDir = temp.newFolder("hedge")
+            val startedNs = System.nanoTime()
+            try {
+                val (picture, _) = runBlocking {
+                    withTimeout(10_000) {
+                        FastDownloader("unused", "").transfer(planForUrl("${server.url}/137", total.toLong()), workDir) { line ->
+                            events.add(Progress.parse(line) as ProgressLine.Download)
+                        }
+                    }
+                }
+                val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedNs)
+                assertTrue("Expected hedge to finish well before 12s stall, elapsed=${elapsedMs}ms", elapsedMs < 5_000)
+                assertArrayEquals(sha256(data), sha256(picture))
+                assertTrue("Expected hedged request for remaining small tail",
+                    server.requests.any { it.range == stallPoint until half })
+                assertTrue("Expected slow socket to be cancelled after hedge won",
+                    slowCancelledLatch.await(2, TimeUnit.SECONDS) && slowSocketCancelled.get())
+                var prev = 0L
+                for (event in events) {
+                    val downloaded = requireNotNull(event.downloadedBytes)
+                    assertTrue("Progress went backwards: $prev -> $downloaded", downloaded >= prev)
+                    assertTrue("Progress exceeded total: $downloaded > $total", downloaded <= total.toLong())
+                    prev = downloaded
+                }
+                assertEquals("finished", events.last().status)
+                assertEquals(total.toLong(), events.last().downloadedBytes)
+                assertEquals(2, File(workDir, "stream-137.chunks").readLines().drop(1).size)
+            } finally {
+                releaseStall.countDown()
+            }
+        }
+    }
+
+    @Test fun adaptiveConcurrencyScalesUpOnPerConnectionThrottledServer() {
+        val total = 20 shl 20
+        val data = Random(13).nextBytes(total)
+        val perConnRate = 1_200_000L
+
+        FlexibleRangeServer(mapOf("137" to data)) { req ->
+            Thread.sleep(10)
+            req.sendPacedRange(data, req.range.first, req.range.last, perConnRate)
+        }.use { server ->
+            val workDir = temp.newFolder("scale-up")
+            val (picture, _) = runBlocking {
+                withTimeout(20_000) {
+                    FastDownloader("unused", "").transfer(planForUrl("${server.url}/137", total.toLong()), workDir) {}
+                }
+            }
+            assertArrayEquals(sha256(data), sha256(picture))
+            assertTrue("Expected adaptive concurrency to scale above initial 6 workers, peak=${server.peakConcurrent.get()}",
+                server.peakConcurrent.get() >= 10)
+        }
+    }
+
+    @Test fun adaptiveConcurrencyBacksOffCleanlyOn429CappedServer() {
+        val total = 24 shl 20
+        val data = Random(14).nextBytes(total)
+        val perConnRate = 2_000_000L
+        val total429s = AtomicInteger()
+
+        FlexibleRangeServer(mapOf("137" to data)) { req ->
+            Thread.sleep(15)
+            if (req.activeConcurrent > 6) {
+                total429s.incrementAndGet()
+                req.sendEmptyStatus(429, keepAlive = true)
+            } else {
+                req.sendPacedRange(data, req.range.first, req.range.last, perConnRate)
+            }
+        }.use { server ->
+            val workDir = temp.newFolder("cap-429")
+            val (picture, _) = runBlocking {
+                withTimeout(20_000) {
+                    FastDownloader("unused", "").transfer(planForUrl("${server.url}/137", total.toLong()), workDir) {}
+                }
+            }
+            assertArrayEquals(sha256(data), sha256(picture))
+            assertTrue("Expected bounded 429 probe count (1..4), got ${total429s.get()}", total429s.get() in 1..4)
+            assertTrue("Expected capped request count without repeated probing, got ${server.requests.size}",
+                server.requests.size <= 10)
+        }
+    }
+
+    @Test fun resumeMergesByteRangeAndLegacyIndexLinesAndTruncatesPartialLine() {
+        val total = 4 shl 20
+        val data = Random(15).nextBytes(total)
+        val threeMiB = 3 shl 20
+        val workDir = temp.newFolder("resume-ranges")
+        val part = File(workDir, "stream-137.part")
+        part.writeBytes(data.copyOf(threeMiB).copyOf(total))
+        File(workDir, "stream-137.chunks").writeText(
+            "v1 $total 2\n0\n0-524287\n2097152-3145727\n3145728-41943"
+        )
+
+        val firstLine = CountDownLatch(1)
+        RangeServer(mapOf("137" to data)) {
+            firstLine.await(3, TimeUnit.SECONDS)
+            206
+        }.use { server ->
+            val lines = mutableListOf<String>()
+            val (picture, _) = runBlocking {
+                withTimeout(10_000) {
+                    FastDownloader("unused", "").transfer(planForUrl("${server.url}/137?test=1", total.toLong()), workDir) { line ->
+                        lines.add(line)
+                        firstLine.countDown()
+                    }
+                }
+            }
+            assertEquals(threeMiB until total, server.requests.single().range)
+            assertEquals(threeMiB.toLong(), (Progress.parse(lines.first()) as ProgressLine.Download).downloadedBytes)
+            assertArrayEquals(sha256(data), sha256(picture))
+            runBlocking {
+                withTimeout(5_000) {
+                    FastDownloader("unused", "").transfer(planForUrl("${server.url}/137?test=1", total.toLong()), workDir) {}
+                }
+            }
+            assertEquals(1, server.requests.size)
+        }
+
+        val largeTotal = 28 shl 20
+        val largeData = Random(16).nextBytes(largeTotal)
+        val completedBytes = 24 shl 20
+        val legacyDir = temp.newFolder("resume-legacy-large")
+        File(legacyDir, "stream-137.part").writeBytes(largeData.copyOf(completedBytes).copyOf(largeTotal))
+        val legacyChunks = planChunks(largeTotal.toLong(), 4L shl 20)
+        assertEquals(7, legacyChunks.size)
+        File(legacyDir, "stream-137.chunks").writeText("v1 $largeTotal ${legacyChunks.size}\n0\n1\n2\n3\n4\n5\n")
+
+        RangeServer(mapOf("137" to largeData)).use { server ->
+            val (picture, _) = runBlocking {
+                withTimeout(10_000) {
+                    FastDownloader("unused", "").transfer(planForUrl("${server.url}/137?test=1", largeTotal.toLong()), legacyDir) {}
+                }
+            }
+            assertEquals(completedBytes until largeTotal, server.requests.single().range)
+            assertArrayEquals(sha256(largeData), sha256(picture))
+            assertEquals("v1 $largeTotal ${planInitialSegments(largeTotal.toLong()).size}",
+                File(legacyDir, "stream-137.chunks").readLines().first())
+            runBlocking {
+                withTimeout(5_000) {
+                    FastDownloader("unused", "").transfer(planForUrl("${server.url}/137?test=1", largeTotal.toLong()), legacyDir) {}
+                }
+            }
+            assertEquals(1, server.requests.size)
+        }
+    }
+
+    @Test fun redirectUrlPinningSkipsExtraHopsAndResetsOnFailure() {
+        val total = 49 shl 20
+        val data = Random(17).nextBytes(total)
+        val expectedHash = sha256(data)
+
+        run {
+            val redirectHits = AtomicInteger()
+            val cdnHits = AtomicInteger()
+            FlexibleRangeServer(mapOf("137" to data)) { req ->
+                when (req.path) {
+                    "/redirect/137" -> {
+                        redirectHits.incrementAndGet()
+                        req.sendRedirect("/cdn1/137")
+                    }
+                    "/cdn1/137" -> {
+                        cdnHits.incrementAndGet()
+                        req.sendFullRange(206, data, req.range.first, req.range.last, keepAlive = true)
+                    }
+                    else -> req.sendEmptyStatus(404, keepAlive = false)
+                }
+            }.use { server ->
+                val workDir = temp.newFolder("redirect-pin")
+                val (picture, _) = runBlocking {
+                    withTimeout(15_000) {
+                        FastDownloader("unused", "").transfer(planForUrl("${server.url}/redirect/137", total.toLong()), workDir) {}
+                    }
+                }
+                assertArrayEquals(expectedHash, sha256(picture))
+                assertTrue("Expected pinned CDN URL to serve later chunks directly: redirects=${redirectHits.get()}, cdn=${cdnHits.get()}",
+                    redirectHits.get() < cdnHits.get())
+            }
+        }
+
+        for (failureStatus in listOf(403, 404)) {
+            val cdn1Served = AtomicInteger()
+            val cdn1Failures = AtomicInteger()
+            val cdn2Hits = AtomicInteger()
+            FlexibleRangeServer(mapOf("137" to data)) { req ->
+                when (req.path) {
+                    "/redirect/137" -> {
+                        val target = if (cdn1Served.get() >= 6) "/cdn2/137" else "/cdn1/137"
+                        req.sendRedirect(target)
+                    }
+                    "/cdn1/137" -> {
+                        val n = cdn1Served.incrementAndGet()
+                        if (n <= 6) {
+                            req.sendFullRange(206, data, req.range.first, req.range.last, keepAlive = true)
+                        } else {
+                            cdn1Failures.incrementAndGet()
+                            req.sendEmptyStatus(failureStatus, keepAlive = true)
+                        }
+                    }
+                    "/cdn2/137" -> {
+                        cdn2Hits.incrementAndGet()
+                        req.sendFullRange(206, data, req.range.first, req.range.last, keepAlive = true)
+                    }
+                    else -> req.sendEmptyStatus(404, keepAlive = false)
+                }
+            }.use { server ->
+                val workDir = temp.newFolder("redirect-reset-$failureStatus")
+                val (picture, _) = runBlocking {
+                    withTimeout(15_000) {
+                        FastDownloader("unused", "").transfer(planForUrl("${server.url}/redirect/137", total.toLong()), workDir) {}
+                    }
+                }
+                assertArrayEquals(expectedHash, sha256(picture))
+                assertTrue("Expected pinned URL to encounter HTTP $failureStatus", cdn1Failures.get() >= 1)
+                assertTrue("Expected fallback to original URL redirector -> /cdn2/137", cdn2Hits.get() >= 1)
+            }
+        }
+    }
+
+    @Test fun downloadRecoversFrom403ViaRefreshPreservingCompletedChunkAndMuxing() {
+        val total = 10 shl 20
+        val data = Random(18).nextBytes(total)
+        val chunks = planInitialSegments(total.toLong())
+        assertTrue("Expected at least 3 chunks for 10 MiB payload, got ${chunks.size}", chunks.size >= 3)
+        val chunk0 = chunks[0].first.toInt()..chunks[0].last.toInt()
+        val chunk2 = chunks[2].first.toInt()..chunks[2].last.toInt()
+        val work = temp.newFolder("refresh-recover")
+        val sidecar = File(work, "tmp/sd-fast/stream-137.chunks")
+        val staleFailed = CountDownLatch(1)
+        val refreshCalls = AtomicInteger()
+        val fakeFfmpeg = createFakeMuxScript()
+        val muxDownloader = FastDownloader(
+            fakeFfmpeg.absolutePath,
+            "",
+            OkHttpClient.Builder().retryOnConnectionFailure(false).build()
+        )
+        val spec = DownloadSpec(
+            url = request.source.input,
+            argv = emptyList(),
+            processId = "refresh-ok",
+            workDir = work,
+            logFile = File(work, "job.log"),
+            request = request.copy(streams = StreamPick("137", null, false), embedMetadata = false)
+        )
+
+        FlexibleRangeServer(mapOf("137" to data)) { req ->
+            when (req.path) {
+                "/stale/137" -> when (req.range) {
+                    chunk0 -> req.sendFullRange(206, data, req.range.first, req.range.last, keepAlive = true)
+                    chunk2 -> {
+                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                        while (System.nanoTime() < deadline) {
+                            if (sidecar.isFile && sidecar.readText().lines().drop(1).contains("0")) break
+                            Thread.sleep(10)
+                        }
+                        staleFailed.countDown()
+                        req.sendEmptyStatus(403, keepAlive = false)
+                    }
+                    else -> {
+                        staleFailed.await(5, TimeUnit.SECONDS)
+                        req.sendEmptyStatus(403, keepAlive = false)
+                    }
+                }
+                "/fresh/137" -> req.sendFullRange(206, data, req.range.first, req.range.last, keepAlive = true)
+                else -> req.sendEmptyStatus(404, keepAlive = false)
+            }
+        }.use { server ->
+            val lines = mutableListOf<String>()
+            val initialPlan = planForUrl("${server.url}/stale/137", total.toLong())
+            val refreshedPlan = planForUrl("${server.url}/fresh/137", total.toLong())
+            runBlocking {
+                withTimeout(15_000) {
+                    muxDownloader.download(
+                        initialPlan,
+                        spec,
+                        onForbiddenRefresh = {
+                            refreshCalls.incrementAndGet()
+                            assertTrue("Expected .part preserved across 403 refresh", File(work, "tmp/sd-fast/stream-137.part").isFile)
+                            assertTrue("Expected chunk 0 preserved in sidecar", sidecar.readLines().drop(1).contains("0"))
+                            refreshedPlan
+                        }
+                    ) { lines.add(it) }
+                }
+            }
+            assertEquals(1, refreshCalls.get())
+            val freshRequests = server.requests.filter { it.path == "/fresh/137" }
+            assertTrue("Expected remaining chunks fetched from refreshed URL", freshRequests.isNotEmpty())
+            assertTrue("Chunk 0 must NOT be re-requested after refresh: $freshRequests",
+                freshRequests.none { it.range == chunk0 })
+            assertTrue("Expected chunk 2 fetched from refreshed URL: $freshRequests",
+                freshRequests.any { it.range == chunk2 })
+            assertFalse("Expected fast staging dir removed after mux", File(work, "tmp/sd-fast").exists())
+            assertTrue(lines.contains("[sdpp] Merger started"))
+            assertTrue(lines.contains("[sdpp] Merger finished"))
+            val outputPath = File(work, "outputs.txt").readText().trim()
+            val outputFile = File(outputPath)
+            assertTrue("Expected muxed output file to exist at $outputPath", outputFile.isFile)
+            assertArrayEquals(sha256(data), sha256(outputFile))
+            assertEquals("NA", File(work, "playlist-index.txt").readText().trim())
+        }
+    }
+
+    @Test fun downloadForbiddenRefreshRetriesAtMostOnceAndDiscardsFastDirOnFailure() {
+        val data = Random(19).nextBytes(4096)
+
+        run {
+            val work = temp.newFolder("refresh-null")
+            val spec = DownloadSpec(request.source.input, emptyList(), "refresh-null", work, File(work, "job.log"), request)
+            val refreshCalls = AtomicInteger()
+            RangeServer(mapOf("137" to data)) { 403 }.use { server ->
+                val error = assertThrows(FastFallbackException::class.java) {
+                    runBlocking {
+                        withTimeout(5_000) {
+                            downloader.download(plan(server), spec, onForbiddenRefresh = {
+                                refreshCalls.incrementAndGet()
+                                null
+                            }) {}
+                        }
+                    }
+                }
+                assertEquals(403, error.httpStatus)
+                assertEquals(1, refreshCalls.get())
+                assertFalse(File(work, "tmp/sd-fast").exists())
+            }
+        }
+
+        run {
+            val work = temp.newFolder("refresh-still-403")
+            val spec = DownloadSpec(request.source.input, emptyList(), "refresh-still-403", work, File(work, "job.log"), request)
+            val refreshCalls = AtomicInteger()
+            RangeServer(mapOf("137" to data)) { 403 }.use { server ->
+                val initial = plan(server)
+                val error = assertThrows(FastFallbackException::class.java) {
+                    runBlocking {
+                        withTimeout(5_000) {
+                            downloader.download(initial, spec, onForbiddenRefresh = {
+                                refreshCalls.incrementAndGet()
+                                initial
+                            }) {}
+                        }
+                    }
+                }
+                assertEquals(403, error.httpStatus)
+                assertEquals(1, refreshCalls.get())
+                assertEquals(2, server.requests.size)
+                assertFalse(File(work, "tmp/sd-fast").exists())
+            }
+        }
+
+        run {
+            val work = temp.newFolder("refresh-not-404")
+            val spec = DownloadSpec(request.source.input, emptyList(), "refresh-404", work, File(work, "job.log"), request)
+            val refreshCalls = AtomicInteger()
+            RangeServer(mapOf("137" to data)) { 404 }.use { server ->
+                val error = assertThrows(FastFallbackException::class.java) {
+                    runBlocking {
+                        withTimeout(5_000) {
+                            downloader.download(plan(server), spec, onForbiddenRefresh = {
+                                refreshCalls.incrementAndGet()
+                                plan(server)
+                            }) {}
+                        }
+                    }
+                }
+                assertEquals(404, error.httpStatus)
+                assertEquals(0, refreshCalls.get())
+                assertFalse(File(work, "tmp/sd-fast").exists())
+            }
+        }
+    }
+
+    @Test fun probeContentLengthResolvesLengthRedirectUrlScopedCookiesAndRejectsInvalidResponses() {
+        val total = 65_536
+        val data = Random(20).nextBytes(total)
+        val cookies = listOf(
+            Cookie.Builder().name("match").value("ok").hostOnlyDomain("127.0.0.1").path("/").build(),
+            Cookie.Builder().name("wrong_host").value("no").domain("other.test").path("/").build(),
+            Cookie.Builder().name("wrong_path").value("no").hostOnlyDomain("127.0.0.1").path("/other").build(),
+            Cookie.Builder().name("https_only").value("no").hostOnlyDomain("127.0.0.1").path("/").secure().build()
+        )
+        val seenHeaders = ConcurrentLinkedQueue<Pair<String, Map<String, String>>>()
+
+        FlexibleRangeServer(mapOf("137" to data)) { req ->
+            seenHeaders.add(req.path to req.headers)
+            when (req.path) {
+                "/redirect/137" -> req.sendRedirect("/cdn/137")
+                "/cdn/137" -> req.sendFullRange(206, data, 0, 0, keepAlive = true)
+                "/status-200" -> req.sendFullRange(200, data, 0, 1023, keepAlive = false)
+                "/status-403" -> req.sendEmptyStatus(403, keepAlive = false)
+                "/bad-range-star" -> req.sendRawResponse(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes */$total\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                    byteArrayOf(0)
+                )
+                "/bad-range-span" -> req.sendRawResponse(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-1/$total\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+                    byteArrayOf(0, 1)
+                )
+                "/bad-range-missing" -> req.sendRawResponse(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                    byteArrayOf(0)
+                )
+                "/gzip-encoded" -> req.sendRawResponse(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/$total\r\nContent-Encoding: gzip\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                    byteArrayOf(0)
+                )
+                else -> req.sendEmptyStatus(404, keepAlive = false)
+            }
+        }.use { server ->
+            val probeStream = video.copy(
+                url = "${server.url}/redirect/137",
+                contentLength = null,
+                headers = mapOf("Range" to "bytes=5-9", "Accept-Encoding" to "gzip", "Cookie" to "raw=leak", "X-Test" to "keep"),
+                cookies = cookies
+            )
+            val resolved = runBlocking { withTimeout(5_000) { downloader.probeContentLength(probeStream) } }
+            assertNotNull(resolved)
+            assertEquals(total.toLong(), resolved!!.contentLength)
+            assertEquals("${server.url}/cdn/137", resolved.url)
+
+            val cdnHeaders = seenHeaders.single { it.first == "/cdn/137" }.second
+            assertEquals("bytes=0-0", cdnHeaders["range"])
+            assertEquals("identity", cdnHeaders["accept-encoding"])
+            assertEquals("match=ok", cdnHeaders["cookie"])
+            assertEquals("keep", cdnHeaders["x-test"])
+
+            for (badPath in listOf("/status-200", "/status-403", "/bad-range-star", "/bad-range-span", "/bad-range-missing", "/gzip-encoded")) {
+                val result = runBlocking {
+                    withTimeout(5_000) {
+                        downloader.probeContentLength(probeStream.copy(url = "${server.url}$badPath"))
+                    }
+                }
+                assertNull("Expected null for $badPath", result)
+            }
+        }
+
+        val schemeChangeClient = OkHttpClient.Builder().addInterceptor { chain ->
+            val downgradedRequest = chain.request().newBuilder().url("http://cdn.test/v").build()
+            Response.Builder()
+                .request(downgradedRequest)
+                .protocol(Protocol.HTTP_1_1)
+                .code(206)
+                .message("Partial Content")
+                .header("Content-Range", "bytes 0-0/12345")
+                .body(byteArrayOf(0).toResponseBody())
+                .build()
+        }.build()
+        val schemeResult = runBlocking {
+            FastDownloader("unused", "", schemeChangeClient)
+                .probeContentLength(video.copy(url = "https://origin.test/v", contentLength = null))
+        }
+        assertEquals(12345L, schemeResult?.contentLength)
+        assertEquals("https://origin.test/v", schemeResult?.url)
+    }
+
+    @Test fun resolveUnknownLengthsProbesOnlyPickedNullLengthStreamsAndSkipsKnownOnes() {
+        val data = Random(21).nextBytes(32_768)
+        FlexibleRangeServer(mapOf("137" to data)) { req ->
+            req.sendFullRange(206, data, 0, 0, keepAlive = true)
+        }.use { server ->
+            val unpickedUnknown = video.copy(formatId = "136", url = "${server.url}/136", contentLength = null)
+            val knownEntry = cached(
+                video.copy(url = "${server.url}/137", contentLength = 123L),
+                audio.copy(url = "${server.url}/140", contentLength = 99L),
+                unpickedUnknown
+            )
+            val unchanged = runBlocking { withTimeout(5_000) { downloader.resolveUnknownLengths(request, knownEntry) } }
+            assertSame(knownEntry, unchanged)
+            assertTrue("Must skip network calls when picked lengths are known", server.requests.isEmpty())
+
+            val archiveStream = DirectStream(
+                "137", "${server.url}/137", "mp4", "h264", null, null, emptyMap(), isDirectHttp = true
+            )
+            val progressiveReq = request.copy(streams = StreamPick("137", null, false))
+            val unknownEntry = cached(archiveStream, unpickedUnknown)
+            assertNull(resolveFastPlan(progressiveReq, unknownEntry))
+
+            val probed = runBlocking { withTimeout(5_000) { downloader.resolveUnknownLengths(progressiveReq, unknownEntry) } }
+            assertEquals(1, server.requests.size)
+            assertEquals("/137", server.requests.single().path)
+            assertEquals(0..0, server.requests.single().range)
+            assertNull("Unpicked stream must remain untouched", probed.streamsById.getValue("136").contentLength)
+            val plan = requireNotNull(resolveFastPlan(progressiveReq, probed) as? FastPlan.Video)
+            assertEquals(data.size.toLong(), plan.video.contentLength)
+        }
+    }
+
+    @Test fun resolveUnknownLengthsProbesEligibleAudioAndSkipsIneligibleAudio() {
+        val data = Random(22).nextBytes(24_576)
+        FlexibleRangeServer(mapOf("140" to data)) { req ->
+            req.sendFullRange(206, data, 0, 0, keepAlive = true)
+        }.use { server ->
+            val unknownAac = audio.copy(url = "${server.url}/140", contentLength = null)
+            val unknownOpus = DirectStream("251", "${server.url}/251", "webm", null, "opus", null, emptyMap(), true)
+            val thumbInfo = info.copy(thumbnailUrl = "https://cdn.test/thumb.jpg")
+            fun entry(vararg streams: DirectStream, thumb: String? = thumbInfo.thumbnailUrl) = CachedExtraction(
+                "clip", request.source.input, null, 0, Long.MAX_VALUE, thumbInfo.copy(thumbnailUrl = thumb),
+                streams.associateBy { it.formatId }, null
+            )
+
+            val opusCoverReq = request.copy(
+                output = OutputChoice.Audio(AudioFormat.OPUS, null),
+                streams = StreamPick(null, "251", false),
+                embedCover = true
+            )
+            val eOpusCover = entry(unknownOpus)
+            assertSame(eOpusCover, runBlocking { withTimeout(5_000) { downloader.resolveUnknownLengths(opusCoverReq, eOpusCover) } })
+            val m4aOrigOpusReq = request.copy(
+                output = OutputChoice.Audio(AudioFormat.M4A, null),
+                streams = StreamPick(null, "251", false),
+                embedCover = false
+            )
+            val eOpus = entry(unknownOpus)
+            assertSame(eOpus, runBlocking { withTimeout(5_000) { downloader.resolveUnknownLengths(m4aOrigOpusReq, eOpus) } })
+
+            val missingThumbReq = request.copy(
+                output = OutputChoice.Audio(AudioFormat.MP3, 192),
+                streams = StreamPick(null, "140", false),
+                embedCover = true
+            )
+            val eNoThumb = entry(unknownAac, thumb = null)
+            assertSame(eNoThumb, runBlocking { withTimeout(5_000) { downloader.resolveUnknownLengths(missingThumbReq, eNoThumb) } })
+            assertTrue("Ineligible audio requests must not send probe requests", server.requests.isEmpty())
+
+            val eligibleReq = request.copy(
+                output = OutputChoice.Audio(AudioFormat.M4A, null),
+                streams = StreamPick(null, "140", false),
+                embedCover = true
+            )
+            val eEligible = entry(unknownAac, unknownOpus)
+            assertNull(resolveFastPlan(eligibleReq, eEligible))
+            val probed = runBlocking { withTimeout(5_000) { downloader.resolveUnknownLengths(eligibleReq, eEligible) } }
+            assertEquals(1, server.requests.size)
+            assertEquals("/140", server.requests.single().path)
+            assertEquals(0..0, server.requests.single().range)
+            assertNull(probed.streamsById.getValue("251").contentLength)
+            val plan = requireNotNull(resolveFastPlan(eligibleReq, probed) as? FastPlan.Audio)
+            assertEquals(data.size.toLong(), plan.audio.contentLength)
+            assertEquals("https://cdn.test/thumb.jpg", plan.coverUrl)
+        }
+    }
+
+    @Test fun audioDownloadTransfersAudioAndCoverInParallelAndExtractsOutput() {
+        val audioBytes = Random(23).nextBytes(4 shl 20)
+        val coverBytes = Random(24).nextBytes(32_768)
+        val bothInFlight = CountDownLatch(2)
+        val coverStarted = AtomicBoolean(false)
+        val audioStarted = AtomicBoolean(false)
+        val work = temp.newFolder("audio-e2e")
+        val coverCopyTarget = File(work, "captured-cover.img")
+        val fakeFfmpeg = createFakeAudioMuxScript(coverCopyTarget)
+        val audioDownloader = FastDownloader(
+            fakeFfmpeg.absolutePath,
+            "",
+            OkHttpClient.Builder().retryOnConnectionFailure(false).build()
+        )
+        val audioRequest = request.copy(
+            output = OutputChoice.Audio(AudioFormat.M4A, null),
+            streams = StreamPick(null, "140", false),
+            embedCover = true,
+            embedMetadata = true
+        )
+        val spec = DownloadSpec(
+            url = request.source.input,
+            argv = emptyList(),
+            processId = "audio-ok",
+            workDir = work,
+            logFile = File(work, "job.log"),
+            request = audioRequest
+        )
+
+        FlexibleRangeServer(mapOf("140" to audioBytes)) { req ->
+            when (req.path) {
+                "/audio/140" -> {
+                    if (audioStarted.compareAndSet(false, true)) bothInFlight.countDown()
+                    bothInFlight.await(3, TimeUnit.SECONDS)
+                    req.sendFullRange(206, audioBytes, req.range.first, req.range.last, keepAlive = true)
+                }
+                "/cover.jpg" -> {
+                    if (coverStarted.compareAndSet(false, true)) bothInFlight.countDown()
+                    bothInFlight.await(3, TimeUnit.SECONDS)
+                    req.sendFullRange(200, coverBytes, 0, coverBytes.size - 1, keepAlive = true)
+                }
+                else -> req.sendEmptyStatus(404, keepAlive = false)
+            }
+        }.use { server ->
+            val audioPlan = FastPlan.Audio(
+                output = OutputChoice.Audio(AudioFormat.M4A, null),
+                audio = audio.copy(url = "${server.url}/audio/140", contentLength = audioBytes.size.toLong(), headers = emptyMap()),
+                coverUrl = "${server.url}/cover.jpg",
+                info = info.copy(title = "My Track", uploader = "Artist", webpageUrl = "https://site.test/track")
+            )
+            val lines = mutableListOf<String>()
+            runBlocking {
+                withTimeout(15_000) {
+                    audioDownloader.download(audioPlan, spec) { lines.add(it) }
+                }
+            }
+            assertTrue("Expected audio and cover to download concurrently", bothInFlight.count == 0L)
+            assertArrayEquals("Cover image must match downloaded bytes", sha256(coverBytes), sha256(coverCopyTarget))
+            assertFalse("Expected fast staging dir cleaned after extract", File(work, "tmp/sd-fast").exists())
+
+            val downloadEvents = lines.mapNotNull { Progress.parse(it) as? ProgressLine.Download }
+            assertTrue(downloadEvents.any { it.formatId == "140" && it.status == "downloading" })
+            assertEquals(1, downloadEvents.count { it.formatId == "140" && it.status == "finished" })
+            val startedIdx = lines.indexOf("[sdpp] ExtractAudio started")
+            val finishedIdx = lines.indexOf("[sdpp] ExtractAudio finished")
+            assertTrue("Expected ExtractAudio started before finished: $lines", startedIdx >= 0 && finishedIdx > startedIdx)
+            assertTrue(lines.none { "Merger" in it })
+
+            val outputPath = File(work, "outputs.txt").readText().trim()
+            val outputFile = File(outputPath)
+            assertEquals("My Track.m4a", outputFile.name)
+            assertTrue("Expected extracted audio file at $outputPath", outputFile.isFile)
+            assertArrayEquals(sha256(audioBytes), sha256(outputFile))
+            assertEquals("NA", File(work, "playlist-index.txt").readText().trim())
+        }
+    }
+
+    @Test fun audioDownloadCoverFailureCancelsInFlightAudioAndCleansFastDir() {
+        val audioBytes = Random(25).nextBytes(4096)
+
+        for (coverCase in listOf("404", "500", "403", "empty", "oversized")) {
+            val work = temp.newFolder("cover-fail-$coverCase")
+            val keepFile = File(work, "tmp/yt-dlp.part").apply {
+                parentFile!!.mkdirs()
+                writeText("keep")
+            }
+            val audioStarted = CountDownLatch(1)
+            val releaseAudio = CountDownLatch(1)
+            val refreshCalls = AtomicInteger()
+            val spec = DownloadSpec(
+                url = request.source.input,
+                argv = emptyList(),
+                processId = "cover-fail-$coverCase",
+                workDir = work,
+                logFile = File(work, "job.log"),
+                request = request.copy(output = OutputChoice.Audio(AudioFormat.MP3, 320), embedCover = true)
+            )
+
+            FlexibleRangeServer(mapOf("140" to audioBytes)) { req ->
+                when (req.path) {
+                    "/audio/140" -> {
+                        audioStarted.countDown()
+                        releaseAudio.await(8, TimeUnit.SECONDS)
+                        req.sendFullRange(206, audioBytes, req.range.first, req.range.last, keepAlive = false)
+                    }
+                    "/cover.jpg" -> {
+                        audioStarted.await(3, TimeUnit.SECONDS)
+                        when (coverCase) {
+                            "404" -> req.sendEmptyStatus(404, keepAlive = false)
+                            "500" -> req.sendEmptyStatus(500, keepAlive = false)
+                            "403" -> req.sendEmptyStatus(403, keepAlive = false)
+                            "empty" -> req.sendEmptyStatus(200, keepAlive = false)
+                            "oversized" -> req.sendRawResponse(
+                                "HTTP/1.1 200 OK\r\nContent-Length: 11000000\r\nConnection: close\r\n\r\n"
+                            )
+                            else -> req.sendEmptyStatus(500, keepAlive = false)
+                        }
+                    }
+                    else -> req.sendEmptyStatus(404, keepAlive = false)
+                }
+            }.use { server ->
+                val audioPlan = FastPlan.Audio(
+                    output = OutputChoice.Audio(AudioFormat.MP3, 320),
+                    audio = audio.copy(url = "${server.url}/audio/140", contentLength = audioBytes.size.toLong(), headers = emptyMap()),
+                    coverUrl = "${server.url}/cover.jpg",
+                    info = info
+                )
+                try {
+                    val error = assertThrows(FastFallbackException::class.java) {
+                        runBlocking {
+                            withTimeout(5_000) {
+                                downloader.download(audioPlan, spec, onForbiddenRefresh = {
+                                    refreshCalls.incrementAndGet()
+                                    audioPlan
+                                }) {}
+                            }
+                        }
+                    }
+                    assertEquals("Cover download failed", error.message)
+                    assertNull("Cover failure must not mimic audio HTTP 403", error.httpStatus)
+                    assertEquals("Cover failure must not trigger audio refresh ($coverCase)", 0, refreshCalls.get())
+                    assertFalse("Expected tmp/sd-fast cleaned ($coverCase)", File(work, "tmp/sd-fast").exists())
+                    assertFalse("Expected no outputs.txt ($coverCase)", File(work, "outputs.txt").exists())
+                    assertEquals("keep", keepFile.readText())
+                } finally {
+                    releaseAudio.countDown()
+                }
+            }
+        }
+    }
+
+    @Test fun audioDownloadRecoversFrom403ViaRefreshPreservingCompletedChunk() {
+        val total = 10 shl 20
+        val audioBytes = Random(26).nextBytes(total)
+        val coverBytes = Random(27).nextBytes(8_192)
+        val chunks = planInitialSegments(total.toLong())
+        assertTrue(chunks.size >= 3)
+        val chunk0 = chunks[0].first.toInt()..chunks[0].last.toInt()
+        val chunk2 = chunks[2].first.toInt()..chunks[2].last.toInt()
+        val work = temp.newFolder("audio-refresh-recover")
+        val sidecar = File(work, "tmp/sd-fast/stream-140.chunks")
+        val staleFailed = CountDownLatch(1)
+        val refreshCalls = AtomicInteger()
+        val coverCopyTarget = File(work, "refreshed-cover.img")
+        val fakeFfmpeg = createFakeAudioMuxScript(coverCopyTarget)
+        val audioDownloader = FastDownloader(
+            fakeFfmpeg.absolutePath,
+            "",
+            OkHttpClient.Builder().retryOnConnectionFailure(false).build()
+        )
+        val spec = DownloadSpec(
+            url = request.source.input,
+            argv = emptyList(),
+            processId = "audio-refresh-ok",
+            workDir = work,
+            logFile = File(work, "job.log"),
+            request = request.copy(
+                output = OutputChoice.Audio(AudioFormat.M4A, null),
+                streams = StreamPick(null, "140", false),
+                embedCover = true,
+                embedMetadata = false
+            )
+        )
+
+        FlexibleRangeServer(mapOf("140" to audioBytes)) { req ->
+            when (req.path) {
+                "/stale/140" -> when (req.range) {
+                    chunk0 -> req.sendFullRange(206, audioBytes, req.range.first, req.range.last, keepAlive = true)
+                    chunk2 -> {
+                        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                        while (System.nanoTime() < deadline) {
+                            if (sidecar.isFile && sidecar.readText().lines().drop(1).contains("0")) break
+                            Thread.sleep(10)
+                        }
+                        staleFailed.countDown()
+                        req.sendEmptyStatus(403, keepAlive = false)
+                    }
+                    else -> {
+                        staleFailed.await(5, TimeUnit.SECONDS)
+                        req.sendEmptyStatus(403, keepAlive = false)
+                    }
+                }
+                "/fresh/140" -> req.sendFullRange(206, audioBytes, req.range.first, req.range.last, keepAlive = true)
+                "/cover.jpg" -> req.sendFullRange(200, coverBytes, 0, coverBytes.size - 1, keepAlive = true)
+                else -> req.sendEmptyStatus(404, keepAlive = false)
+            }
+        }.use { server ->
+            val initialPlan = FastPlan.Audio(
+                output = OutputChoice.Audio(AudioFormat.M4A, null),
+                audio = audio.copy(url = "${server.url}/stale/140", contentLength = total.toLong(), headers = emptyMap()),
+                coverUrl = "${server.url}/cover.jpg",
+                info = info
+            )
+            val refreshedPlan = initialPlan.copy(
+                audio = initialPlan.audio.copy(url = "${server.url}/fresh/140")
+            )
+            val lines = mutableListOf<String>()
+            runBlocking {
+                withTimeout(15_000) {
+                    audioDownloader.download(
+                        initialPlan,
+                        spec,
+                        onForbiddenRefresh = {
+                            refreshCalls.incrementAndGet()
+                            assertTrue(File(work, "tmp/sd-fast/stream-140.part").isFile)
+                            assertTrue(sidecar.readLines().drop(1).contains("0"))
+                            refreshedPlan
+                        }
+                    ) { lines.add(it) }
+                }
+            }
+            assertEquals(1, refreshCalls.get())
+            val freshRequests = server.requests.filter { it.path == "/fresh/140" }
+            assertTrue(freshRequests.isNotEmpty())
+            assertTrue("Chunk 0 must NOT be re-requested after refresh", freshRequests.none { it.range == chunk0 })
+            assertTrue("Chunk 2 must be fetched from refreshed URL", freshRequests.any { it.range == chunk2 })
+            assertFalse(File(work, "tmp/sd-fast").exists())
+            assertTrue(lines.contains("[sdpp] ExtractAudio started"))
+            assertTrue(lines.contains("[sdpp] ExtractAudio finished"))
+            assertArrayEquals(sha256(coverBytes), sha256(coverCopyTarget))
+            val outputFile = File(File(work, "outputs.txt").readText().trim())
+            assertTrue(outputFile.isFile)
+            assertArrayEquals(sha256(audioBytes), sha256(outputFile))
+            assertEquals("NA", File(work, "playlist-index.txt").readText().trim())
+        }
+    }
+
+    @Test fun realFfmpegAudioArgsPassFfprobeAssertForAllFormats() {
+        val ffmpegExe = findExecutableOnPath("ffmpeg")
+        val ffprobeExe = findExecutableOnPath("ffprobe")
+        val pythonExe = findExecutableOnPath("python") ?: findExecutableOnPath("python3")
+        val assertScript = listOf(
+            File("tools/proof/ffprobe_assert.py"),
+            File("../tools/proof/ffprobe_assert.py")
+        ).firstOrNull { it.isFile }
+        assumeTrue(
+            "Requires ffmpeg, ffprobe, python, and tools/proof/ffprobe_assert.py on PATH",
+            ffmpegExe != null && ffprobeExe != null && pythonExe != null && assertScript != null
+        )
+
+        val dir = temp.newFolder("real-ffmpeg-audio")
+        val srcM4a = File(dir, "stream-140.part")
+        val srcWebm = File(dir, "stream-251.part")
+        val coverImg = File(dir, "cover.img")
+
+        runTool(
+            ffmpegExe!!, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "anoisesrc=d=5:c=pink:r=48000:a=0.3",
+            "-ac", "2", "-c:a", "aac", "-b:a", "128k", "-f", "mp4", srcM4a.path
+        )
+        runTool(
+            ffmpegExe, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "anoisesrc=d=5:c=pink:r=48000:a=0.3",
+            "-ac", "2", "-c:a", "libopus", "-b:a", "128k", "-f", "webm", srcWebm.path
+        )
+        runTool(
+            ffmpegExe, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=1",
+            "-frames:v", "1", "-f", "mjpeg", coverImg.path
+        )
+
+        val srcM4aHash = audioPacketHash(ffmpegExe, srcM4a)
+
+        data class AudioCase(
+            val name: String,
+            val input: File,
+            val cover: File?,
+            val format: AudioFormat,
+            val bitrateKbps: Int?,
+            val sourceAcodec: String?,
+            val assertFlags: List<String>
+        )
+
+        val cases = listOf(
+            AudioCase(
+                "m4a-copy", srcM4a, coverImg, AudioFormat.M4A, null, "mp4a.40.2",
+                listOf("--format", "m4a", "--acodec", "aac", "--require-attached-pic")
+            ),
+            AudioCase(
+                "m4a-192", srcM4a, coverImg, AudioFormat.M4A, 192, "mp4a.40.2",
+                listOf("--format", "m4a", "--acodec", "aac", "--audio-kbps", "192", "--require-attached-pic")
+            ),
+            AudioCase(
+                "mp3-320", srcM4a, coverImg, AudioFormat.MP3, 320, "mp4a.40.2",
+                listOf("--format", "mp3", "--acodec", "mp3", "--audio-kbps", "320", "--require-attached-pic")
+            ),
+            AudioCase(
+                "flac", srcM4a, coverImg, AudioFormat.FLAC, null, "mp4a.40.2",
+                listOf("--format", "flac", "--acodec", "flac", "--require-cover")
+            ),
+            AudioCase(
+                "wav", srcM4a, null, AudioFormat.WAV, null, "mp4a.40.2",
+                listOf("--format", "wav", "--acodec", "pcm_s16le", "--forbid-cover")
+            ),
+            AudioCase(
+                "opus-copy", srcWebm, null, AudioFormat.OPUS, null, "opus",
+                listOf("--format", "opus", "--acodec", "opus", "--forbid-cover")
+            ),
+            AudioCase(
+                "opus-encode", srcM4a, null, AudioFormat.OPUS, null, "mp4a.40.2",
+                listOf("--format", "opus", "--acodec", "opus", "--forbid-cover")
+            )
+        )
+
+        for (case in cases) {
+            val outFile = File(dir, "${case.name}.${case.format.ext}")
+            val args = buildFfmpegAudioArgs(
+                ffmpegPath = ffmpegExe,
+                audioFile = case.input,
+                coverFile = case.cover,
+                outputFile = outFile,
+                format = case.format,
+                bitrateKbps = case.bitrateKbps,
+                sourceAcodec = case.sourceAcodec,
+                embedMetadata = true,
+                title = "Proof Title",
+                uploader = "Proof Artist",
+                webpageUrl = "https://example.test/watch?v=proof"
+            )
+            runTool(*args.toTypedArray())
+            val probeJson = runTool(
+                ffprobeExe!!, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", outFile.path
+            )
+            val probeFile = File(dir, "${case.name}.ffprobe.json")
+            probeFile.writeText(probeJson, Charsets.UTF_8)
+            val assertOut = runTool(
+                pythonExe!!, "-I", "-X", "utf8", assertScript!!.path, probeFile.path,
+                "--title", "Proof Title", "--artist", "Proof Artist", *case.assertFlags.toTypedArray()
+            )
+            assertTrue("Expected PASS from ffprobe_assert.py for ${case.name}, got: $assertOut", assertOut.startsWith("PASS "))
+            if (case.name == "m4a-copy") {
+                assertEquals("M4A original must stream-copy audio packets bit-identically", srcM4aHash, audioPacketHash(ffmpegExe, outFile))
+            } else if (case.name == "m4a-192") {
+                assertFalse("M4A 192k must re-encode audio packets", srcM4aHash == audioPacketHash(ffmpegExe, outFile))
+            }
+        }
+
+        val srcM4aBytes = srcM4a.readBytes()
+        val coverBytes = coverImg.readBytes()
+        FlexibleRangeServer(mapOf("140" to srcM4aBytes)) { req ->
+            when (req.path) {
+                "/140" -> req.sendFullRange(206, srcM4aBytes, req.range.first, req.range.last, keepAlive = true)
+                "/cover.jpg" -> req.sendFullRange(200, coverBytes, 0, coverBytes.size - 1, keepAlive = true)
+                else -> req.sendEmptyStatus(404, keepAlive = false)
+            }
+        }.use { server ->
+            val work = temp.newFolder("real-ffmpeg-e2e")
+            val realDownloader = FastDownloader(ffmpegExe, "", OkHttpClient.Builder().retryOnConnectionFailure(false).build())
+            val audioReq = request.copy(
+                output = OutputChoice.Audio(AudioFormat.M4A, null),
+                streams = StreamPick(null, "140", false),
+                embedCover = true,
+                embedMetadata = true
+            )
+            val plan = FastPlan.Audio(
+                output = OutputChoice.Audio(AudioFormat.M4A, null),
+                audio = audio.copy(url = "${server.url}/140", contentLength = srcM4aBytes.size.toLong(), headers = emptyMap()),
+                coverUrl = "${server.url}/cover.jpg",
+                info = info.copy(title = "E2E Proof Track", uploader = "E2E Artist", webpageUrl = "https://example.test/e2e")
+            )
+            val spec = DownloadSpec(
+                url = request.source.input,
+                argv = emptyList(),
+                processId = "real-e2e",
+                workDir = work,
+                logFile = File(work, "job.log"),
+                request = audioReq
+            )
+            runBlocking { withTimeout(20_000) { realDownloader.download(plan, spec) {} } }
+            val savedFile = File(File(work, "outputs.txt").readText().trim())
+            assertTrue("Expected saved audio file at ${savedFile.path}", savedFile.isFile)
+            val probeJson = runTool(
+                ffprobeExe!!, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", savedFile.path
+            )
+            val probeFile = File(dir, "e2e-m4a.ffprobe.json")
+            probeFile.writeText(probeJson, Charsets.UTF_8)
+            val assertOut = runTool(
+                pythonExe!!, "-I", "-X", "utf8", assertScript!!.path, probeFile.path,
+                "--format", "m4a", "--acodec", "aac", "--title", "E2E Proof Track", "--artist", "E2E Artist",
+                "--require-attached-pic"
+            )
+            assertTrue("Expected PASS from ffprobe_assert.py for e2e m4a, got: $assertOut", assertOut.startsWith("PASS "))
+            assertEquals(srcM4aHash, audioPacketHash(ffmpegExe, savedFile))
+        }
+    }
+
+    private fun findExecutableOnPath(name: String): String? {
+        val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+        val candidates = if (isWindows) listOf("$name.exe", name) else listOf(name)
+        val pathDirs = System.getenv("PATH").orEmpty().split(File.pathSeparator)
+        for (dir in pathDirs) {
+            if (dir.isBlank()) continue
+            for (candidate in candidates) {
+                val file = File(dir, candidate)
+                if (file.isFile && file.canExecute()) return file.absolutePath
+            }
+        }
+        return null
+    }
+
+    private fun runTool(vararg command: String): String {
+        val process = ProcessBuilder(*command).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        val exit = process.waitFor()
+        assertEquals("Command failed (${command.joinToString(" ")}): $output", 0, exit)
+        return output
+    }
+
+    private fun audioPacketHash(ffmpegExe: String, media: File): String =
+        runTool(ffmpegExe, "-v", "error", "-i", media.path, "-map", "0:a:0", "-c", "copy", "-f", "hash", "-").trim()
+
+    private fun createFakeAudioMuxScript(coverCopyTarget: File): File {
+        val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+        return if (isWindows) {
+            temp.newFile("fake-audio-ffmpeg-${System.nanoTime()}.cmd").apply {
+                writeText(
+                    "@echo off\r\n" +
+                        "set \"src=%~7\"\r\n" +
+                        "set \"cov=%~9\"\r\n" +
+                        "copy /b \"%cov%\" \"${coverCopyTarget.absolutePath}\" >nul\r\n" +
+                        ":loop\r\n" +
+                        "if \"%~1\"==\"\" goto done\r\n" +
+                        "set \"last=%~1\"\r\n" +
+                        "shift\r\n" +
+                        "goto loop\r\n" +
+                        ":done\r\n" +
+                        "copy /b \"%src%\" \"%last%\" >nul\r\n"
+                )
+            }
+        } else {
+            temp.newFile("fake-audio-ffmpeg-${System.nanoTime()}.sh").apply {
+                writeText(
+                    "#!/bin/sh\n" +
+                        "src=\"\$7\"\n" +
+                        "cov=\"\$9\"\n" +
+                        "cp \"\$cov\" \"${coverCopyTarget.absolutePath}\"\n" +
+                        "for last in \"\$@\"; do :; done\n" +
+                        "cp \"\$src\" \"\$last\"\n"
+                )
+                setExecutable(true)
+            }
+        }
+    }
+
+    private fun createFakeMuxScript(): File {
+        val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+        val script = if (isWindows) {
+            temp.newFile("fake-ffmpeg.cmd").apply {
+                writeText(
+                    "@echo off\r\n" +
+                        "set \"src=%~7\"\r\n" +
+                        ":loop\r\n" +
+                        "if \"%~1\"==\"\" goto done\r\n" +
+                        "set \"last=%~1\"\r\n" +
+                        "shift\r\n" +
+                        "goto loop\r\n" +
+                        ":done\r\n" +
+                        "copy /b \"%src%\" \"%last%\" >nul\r\n"
+                )
+            }
+        } else {
+            temp.newFile("fake-ffmpeg.sh").apply {
+                writeText("#!/bin/sh\nsrc=\"\$7\"\nfor last in \"\$@\"; do :; done\ncp \"\$src\" \"\$last\"\n")
+                setExecutable(true)
+            }
+        }
+        return script
+    }
+
+    private fun planForUrl(url: String, length: Long): FastPlan.Video = FastPlan.Video(
+        output,
+        video.copy(url = url, contentLength = length, headers = emptyMap()),
+        null,
+        false,
+        info
+    )
+
+    private fun sha256(file: File): ByteArray {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(1 shl 20)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest()
+    }
+
     private data class Received(val id: String, val range: IntRange, val headers: Map<String, String>)
+
+    private class FlexRequest(
+        val path: String,
+        val range: IntRange,
+        val headers: Map<String, String>,
+        val activeConcurrent: Int,
+        val socket: Socket,
+        val input: BufferedInputStream,
+        val output: BufferedOutputStream
+    ) {
+        fun sendHeaders(code: Int, start: Int, end: Int, total: Int, keepAlive: Boolean) {
+            val length = end - start + 1
+            val text = buildString {
+                append("HTTP/1.1 $code Test\r\n")
+                append("Content-Length: $length\r\n")
+                if (code == 206) append("Content-Range: bytes $start-$end/$total\r\n")
+                append("Connection: ${if (keepAlive) "keep-alive" else "close"}\r\n\r\n")
+            }
+            output.write(text.toByteArray())
+            output.flush()
+        }
+
+        fun sendFullRange(code: Int, payload: ByteArray, start: Int, end: Int, keepAlive: Boolean): Boolean {
+            sendHeaders(code, start, end, payload.size, keepAlive)
+            output.write(payload, start, end - start + 1)
+            output.flush()
+            return keepAlive
+        }
+
+        fun sendPacedRange(payload: ByteArray, start: Int, end: Int, bytesPerSec: Long): Boolean {
+            sendHeaders(206, start, end, payload.size, keepAlive = true)
+            val slice = 32 * 1024
+            var offset = start
+            var nextNs = System.nanoTime()
+            while (offset <= end) {
+                val n = minOf(slice, end - offset + 1)
+                val dur = (n * 1_000_000_000L) / bytesPerSec
+                nextNs = maxOf(System.nanoTime(), nextNs) + dur
+                val waitNs = nextNs - System.nanoTime()
+                if (waitNs > 1_000_000L) {
+                    Thread.sleep(waitNs / 1_000_000L, (waitNs % 1_000_000L).toInt())
+                }
+                output.write(payload, offset, n)
+                output.flush()
+                offset += n
+            }
+            return true
+        }
+
+        fun sendRedirect(location: String): Boolean {
+            val text = "HTTP/1.1 302 Found\r\nLocation: $location\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+            output.write(text.toByteArray())
+            output.flush()
+            return true
+        }
+
+        fun sendEmptyStatus(code: Int, keepAlive: Boolean): Boolean {
+            val text = "HTTP/1.1 $code Test\r\nContent-Length: 0\r\nConnection: ${if (keepAlive) "keep-alive" else "close"}\r\n\r\n"
+            output.write(text.toByteArray())
+            output.flush()
+            return keepAlive
+        }
+
+        fun sendRawResponse(headersText: String, body: ByteArray = ByteArray(0)): Boolean {
+            output.write(headersText.toByteArray())
+            if (body.isNotEmpty()) output.write(body)
+            output.flush()
+            return false
+        }
+    }
+
+    private data class RecordedFlexRequest(val path: String, val range: IntRange)
+
+    private class FlexibleRangeServer(
+        private val data: Map<String, ByteArray>,
+        private val handler: (FlexRequest) -> Boolean
+    ) : AutoCloseable {
+        private val serverSocket = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
+        private val pool = Executors.newCachedThreadPool()
+        private val openSockets = ConcurrentLinkedQueue<Socket>()
+        private val activeConcurrent = AtomicInteger()
+        val peakConcurrent = AtomicInteger()
+        val requests = ConcurrentLinkedQueue<RecordedFlexRequest>()
+        val url = "http://127.0.0.1:${serverSocket.localPort}"
+
+        init {
+            pool.submit {
+                while (!serverSocket.isClosed) {
+                    val client = try {
+                        serverSocket.accept()
+                    } catch (_: SocketException) {
+                        break
+                    }
+                    openSockets.add(client)
+                    pool.submit { serve(client) }
+                }
+            }
+        }
+
+        private fun serve(socket: Socket) {
+            try {
+                socket.use { sock ->
+                    sock.soTimeout = 15_000
+                    sock.tcpNoDelay = true
+                    val input = BufferedInputStream(sock.getInputStream(), 16 * 1024)
+                    val output = BufferedOutputStream(sock.getOutputStream(), 256 * 1024)
+                    while (!serverSocket.isClosed) {
+                        val reqLine = readLine(input) ?: return
+                        if (reqLine.isEmpty()) continue
+                        val parts = reqLine.split(' ')
+                        if (parts.size < 2) return
+                        val path = parts[1].substringBefore('?')
+                        val headers = HashMap<String, String>()
+                        while (true) {
+                            val line = readLine(input) ?: return
+                            if (line.isEmpty()) break
+                            val colon = line.indexOf(':')
+                            if (colon > 0) {
+                                headers[line.substring(0, colon).trim().lowercase()] = line.substring(colon + 1).trim()
+                            }
+                        }
+                        val keepAlive = !headers["connection"].equals("close", ignoreCase = true)
+                        val rangeHeader = headers["range"]
+                        val range = if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+                            val bounds = rangeHeader.removePrefix("bytes=").split('-')
+                            bounds[0].toInt()..bounds[1].toInt()
+                        } else {
+                            val defaultSize = data.values.firstOrNull()?.size ?: 1
+                            0 until defaultSize
+                        }
+                        requests.add(RecordedFlexRequest(path, range))
+                        val nowConcurrent = activeConcurrent.incrementAndGet()
+                        peakConcurrent.accumulateAndGet(nowConcurrent, ::maxOf)
+                        val keep = try {
+                            handler(FlexRequest(path, range, headers, nowConcurrent, sock, input, output))
+                        } catch (_: IOException) {
+                            return
+                        } finally {
+                            activeConcurrent.decrementAndGet()
+                        }
+                        if (!keep || !keepAlive) return
+                    }
+                }
+            } catch (_: IOException) {
+            } finally {
+                openSockets.remove(socket)
+            }
+        }
+
+        private fun readLine(input: BufferedInputStream): String? {
+            val sb = StringBuilder()
+            while (true) {
+                val b = input.read()
+                if (b < 0) return if (sb.isEmpty()) null else sb.toString()
+                if (b == '\n'.code) {
+                    if (sb.isNotEmpty() && sb[sb.length - 1] == '\r') sb.setLength(sb.length - 1)
+                    return sb.toString()
+                }
+                sb.append(b.toChar())
+            }
+        }
+
+        override fun close() {
+            serverSocket.close()
+            for (sock in openSockets) {
+                val _ = runCatching { sock.close() }
+            }
+            pool.shutdownNow()
+            pool.awaitTermination(5, TimeUnit.SECONDS)
+        }
+    }
 
     private class RangeServer(val data: Map<String, ByteArray>, val respond: (Received) -> Int = { 206 }) : AutoCloseable {
         private val socket = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))

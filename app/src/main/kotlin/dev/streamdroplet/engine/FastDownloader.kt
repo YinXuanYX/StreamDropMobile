@@ -1,22 +1,32 @@
 package dev.streamdroplet.engine
 
+import dev.streamdroplet.domain.AudioFormat
 import dev.streamdroplet.domain.DownloadRequest
 import dev.streamdroplet.domain.FormatSelector
 import dev.streamdroplet.domain.MediaInfo
 import dev.streamdroplet.domain.OutputChoice
+import dev.streamdroplet.domain.StreamPick
 import dev.streamdroplet.domain.VideoContainer
 import dev.streamdroplet.domain.codecName
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.ArrayDeque
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.LongAdder
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -26,6 +36,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.ConnectionPool
 import okhttp3.Cookie
 import okhttp3.CookieJar
@@ -37,15 +49,26 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 
-internal class FastFallbackException(message: String) : Exception(message)
+internal class FastFallbackException(message: String, val httpStatus: Int? = null) : Exception(message)
 
-internal data class FastPlan(
-    val output: OutputChoice.Video,
-    val video: DirectStream,
-    val audio: DirectStream?,
-    val encodeAudioToAac: Boolean,
+internal sealed interface FastPlan {
     val info: MediaInfo
-)
+
+    data class Video(
+        val output: OutputChoice.Video,
+        val video: DirectStream,
+        val audio: DirectStream?,
+        val encodeAudioToAac: Boolean,
+        override val info: MediaInfo
+    ) : FastPlan
+
+    data class Audio(
+        val output: OutputChoice.Audio,
+        val audio: DirectStream,
+        val coverUrl: String?,
+        override val info: MediaInfo
+    ) : FastPlan
+}
 
 internal fun planChunks(totalBytes: Long, maxChunkBytes: Long = 4L shl 20): List<LongRange> {
     if (totalBytes <= 0) return emptyList()
@@ -68,6 +91,10 @@ internal fun planChunks(totalBytes: Long, maxChunkBytes: Long = 4L shl 20): List
     }
 }
 
+internal fun planInitialSegments(totalBytes: Long): List<LongRange> =
+    if (totalBytes <= 16L shl 20) planChunks(totalBytes, 4L shl 20)
+    else planChunks(totalBytes, 8L shl 20)
+
 internal data class ContentRange(val start: Long, val end: Long, val total: Long)
 
 private val rangePattern = Regex("""bytes ([0-9]+)-([0-9]+)/([0-9]+)""")
@@ -80,11 +107,16 @@ internal fun parseContentRange(header: String?): ContentRange? {
     return ContentRange(start, end, total).takeIf { start <= end && end < total }
 }
 
-internal fun sanitizeOutputFilename(title: String?, fallbackId: String, ext: String): String {
+internal fun sanitizeOutputFilename(
+    title: String?,
+    fallbackId: String,
+    ext: String,
+    defaultStem: String = "video"
+): String {
     fun clean(value: String) = value.filterNot { it.isISOControl() }
         .replace(Regex("""[/\\:*?"<>|]"""), "_").replace(Regex("""\s+"""), " ").trim('.', ' ')
 
-    val stem = clean(title.orEmpty()).ifBlank { clean(fallbackId) }.ifBlank { "video" }
+    val stem = clean(title.orEmpty()).ifBlank { clean(fallbackId) }.ifBlank { defaultStem }
     val suffix = ".$ext"
     val bytes = stem.toByteArray()
     var end = minOf(bytes.size, 150 - suffix.toByteArray().size)
@@ -95,38 +127,165 @@ internal fun sanitizeOutputFilename(title: String?, fallbackId: String, ext: Str
 private val mp4VideoCodecs = setOf("H.264", "HEVC", "VP9", "AV1")
 private val safeFormatId = Regex("[A-Za-z0-9._+-]{1,180}")
 
-internal fun resolveFastPlan(request: DownloadRequest, cached: CachedExtraction): FastPlan? {
+private fun resolveVideoPick(request: DownloadRequest, cached: CachedExtraction): StreamPick? {
     val output = request.output as? OutputChoice.Video ?: return null
     if (request.embedCover && output.container.holdsCover) return null
-    val pick = request.streams ?: run {
+    return request.streams ?: run {
         val options = FormatSelector.options(cached.info).video[output.container].orEmpty()
         val quality = output.quality
         val selected = options.find { it.quality == quality }
             ?: options.filter { (it.quality.tier ?: Int.MAX_VALUE) < (quality.tier ?: Int.MAX_VALUE) }
                 .maxByOrNull { it.quality.tier ?: 0 }
             ?: FormatSelector.defaultQuality(options)?.let { default -> options.find { it.quality == default } }
-        selected?.pick ?: return null
+        selected?.pick
     }
-    fun resolve(id: String) = cached.streamsById[id]?.takeIf {
-        it.isDirectHttp && (it.contentLength ?: 0) > 0 && it.url.toHttpUrlOrNull() != null &&
-            safeFormatId.matches(it.formatId)
+}
+
+private fun isFastStreamBaseEligible(stream: DirectStream): Boolean =
+    stream.isDirectHttp && stream.url.toHttpUrlOrNull() != null && safeFormatId.matches(stream.formatId)
+
+private fun isAacCodec(codec: String?): Boolean =
+    codec != null && (codec.startsWith("mp4a", ignoreCase = true) || codec.startsWith("aac", ignoreCase = true))
+
+private fun isValidAudioOutput(output: OutputChoice.Audio): Boolean {
+    val bitrate = output.bitrateKbps
+    return when (output.format) {
+        AudioFormat.MP3 -> bitrate != null && bitrate > 0
+        AudioFormat.M4A -> bitrate == null || bitrate > 0
+        AudioFormat.OPUS, AudioFormat.FLAC, AudioFormat.WAV -> bitrate == null
     }
-    val video = resolve(pick.videoId ?: return null) ?: return null
-    val audio = pick.audioId?.let { resolve(it) ?: return null }
-    if (audio?.formatId.equals(video.formatId, ignoreCase = true)) return null
-    when (output.container) {
-        VideoContainer.MP4 -> {
-            if (codecName(video.vcodec) !in mp4VideoCodecs) return null
+}
+
+private data class AudioCandidate(
+    val output: OutputChoice.Audio,
+    val audio: DirectStream,
+    val coverUrl: String?
+)
+
+private fun resolveAudioCandidate(request: DownloadRequest, cached: CachedExtraction): AudioCandidate? {
+    val output = request.output as? OutputChoice.Audio ?: return null
+    if (!isValidAudioOutput(output)) return null
+    val coverUrl = if (request.embedCover && output.format.holdsCover) {
+        if (output.format == AudioFormat.OPUS) return null
+        cached.info.thumbnailUrl?.takeIf { it.toHttpUrlOrNull() != null } ?: return null
+    } else {
+        null
+    }
+    val explicitPick = request.streams
+    val audioId = if (explicitPick != null) {
+        explicitPick.audioId ?: return null
+    } else {
+        val options = FormatSelector.options(cached.info).audio[output.format].orEmpty()
+        (options.find { it.bitrateKbps == output.bitrateKbps }
+            ?: options.firstOrNull { it.bitrateKbps != null }
+            ?: options.firstOrNull())?.sourceId ?: return null
+    }
+    val audio = cached.streamsById[audioId] ?: return null
+    if (!isFastStreamBaseEligible(audio)) return null
+    if (output.format == AudioFormat.M4A && output.bitrateKbps == null && !isAacCodec(audio.acodec)) {
+        return null
+    }
+    return AudioCandidate(output, audio, coverUrl)
+}
+
+private fun isContainerCompatible(
+    output: OutputChoice.Video,
+    pick: StreamPick,
+    video: DirectStream,
+    audio: DirectStream?
+): Boolean = when (output.container) {
+    VideoContainer.MP4 -> {
+        if (codecName(video.vcodec) !in mp4VideoCodecs) {
+            false
+        } else {
             val codec = if (audio != null) audio.acodec else video.acodec
             if (audio != null || codec != null) {
-                val aac = codec.orEmpty().startsWith("mp4a", true) || codec.orEmpty().startsWith("aac", true)
-                if (!aac && !(pick.encodeAudioToAac && audio != null)) return null
+                isAacCodec(codec) || (pick.encodeAudioToAac && audio != null)
+            } else {
+                true
             }
         }
-        VideoContainer.MKV -> Unit
-        VideoContainer.WEBM -> if (video.ext != "webm" || audio != null && audio.ext != "webm") return null
     }
-    return FastPlan(output, video, audio, pick.encodeAudioToAac && audio != null, cached.info)
+    VideoContainer.MKV -> true
+    VideoContainer.WEBM -> video.ext == "webm" && (audio == null || audio.ext == "webm")
+}
+
+internal fun resolveFastPlan(request: DownloadRequest, cached: CachedExtraction): FastPlan? =
+    when (val output = request.output) {
+        is OutputChoice.Video -> {
+            val pick = resolveVideoPick(request, cached) ?: return null
+            fun resolve(id: String) = cached.streamsById[id]?.takeIf {
+                isFastStreamBaseEligible(it) && (it.contentLength ?: 0) > 0
+            }
+            val video = resolve(pick.videoId ?: return null) ?: return null
+            val audio = pick.audioId?.let { resolve(it) ?: return null }
+            if (audio?.formatId.equals(video.formatId, ignoreCase = true)) return null
+            if (!isContainerCompatible(output, pick, video, audio)) return null
+            FastPlan.Video(output, video, audio, pick.encodeAudioToAac && audio != null, cached.info)
+        }
+        is OutputChoice.Audio -> {
+            val candidate = resolveAudioCandidate(request, cached) ?: return null
+            if ((candidate.audio.contentLength ?: 0L) <= 0L) return null
+            FastPlan.Audio(candidate.output, candidate.audio, candidate.coverUrl, cached.info)
+        }
+    }
+
+internal fun buildFfmpegAudioArgs(
+    ffmpegPath: String,
+    audioFile: File,
+    coverFile: File?,
+    outputFile: File,
+    format: AudioFormat,
+    bitrateKbps: Int?,
+    sourceAcodec: String?,
+    embedMetadata: Boolean,
+    title: String?,
+    uploader: String?,
+    webpageUrl: String?
+): List<String> = buildList {
+    addAll(listOf(ffmpegPath, "-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", audioFile.path))
+    if (coverFile != null) addAll(listOf("-i", coverFile.path))
+    addAll(listOf("-map", "0:a:0"))
+    if (coverFile != null) addAll(listOf("-map", "1:v:0"))
+    when (format) {
+        AudioFormat.M4A -> {
+            if (bitrateKbps == null) {
+                addAll(listOf("-c:a", "copy"))
+            } else {
+                addAll(listOf("-c:a", "aac", "-b:a", "${bitrateKbps}k"))
+            }
+        }
+        AudioFormat.MP3 -> {
+            val kbps = requireNotNull(bitrateKbps) { "MP3 requires bitrateKbps" }
+            addAll(listOf("-c:a", "libmp3lame", "-b:a", "${kbps}k", "-id3v2_version", "3"))
+        }
+        AudioFormat.FLAC -> addAll(listOf("-c:a", "flac"))
+        AudioFormat.WAV -> addAll(listOf("-c:a", "pcm_s16le"))
+        AudioFormat.OPUS -> {
+            if (sourceAcodec.equals("opus", ignoreCase = true)) {
+                addAll(listOf("-c:a", "copy"))
+            } else {
+                addAll(listOf("-c:a", "libopus"))
+            }
+        }
+    }
+    if (coverFile != null) {
+        addAll(listOf("-c:v", "mjpeg", "-disposition:v:0", "attached_pic"))
+    }
+    fun metadata(key: String, value: String?) {
+        if (!value.isNullOrBlank()) {
+            addAll(listOf("-metadata", "$key=$value"))
+            if (format == AudioFormat.OPUS) {
+                addAll(listOf("-metadata:s:a:0", "$key=$value"))
+            }
+        }
+    }
+    if (embedMetadata) {
+        metadata("title", title)
+        metadata("artist", uploader)
+        metadata("comment", webpageUrl)
+    }
+    add(outputFile.path)
 }
 
 internal fun buildFfmpegMuxArgs(
@@ -237,27 +396,76 @@ internal class FastDownloader(
     private val ffmpegLibPath: String,
     private val client: OkHttpClient = defaultClient
 ) {
-    suspend fun download(plan: FastPlan, spec: DownloadSpec, emitLine: (String) -> Unit) = withContext(Dispatchers.IO) {
+    suspend fun download(
+        plan: FastPlan,
+        spec: DownloadSpec,
+        onForbiddenRefresh: (suspend () -> FastPlan?)? = null,
+        emitLine: (String) -> Unit
+    ) = withContext(Dispatchers.IO) {
         val fastDir = File(spec.workDir, "tmp/sd-fast")
-        val container = plan.output.container
-        val title = plan.info.title ?: spec.title
-        val output = File(spec.workDir, sanitizeOutputFilename(title, plan.info.id, container.ext))
-        val staged = File(fastDir, "mux.${container.ext}")
+        var staged = stagedOutputFile(fastDir, plan)
         try {
-            val (video, audio) = transfer(plan, fastDir, emitLine)
-            emitLine("[sdpp] Merger started")
-            val args = buildFfmpegMuxArgs(
-                ffmpegPath, video, audio, staged, container, plan.encodeAudioToAac,
-                audio != null || plan.video.acodec != null, spec.request?.embedMetadata == true,
-                title, plan.info.uploader ?: spec.uploader, plan.info.webpageUrl ?: spec.url, spec.claimedAtUtc
-            )
-            if (mux(args) != 0 || !staged.isFile || staged.length() == 0L || !staged.renameTo(output)) {
-                throw FastFallbackException("Mux failed")
+            when (plan) {
+                is FastPlan.Video -> {
+                    var activePlan = plan
+                    val (video, audio) = try {
+                        transfer(activePlan, fastDir, emitLine)
+                    } catch (error: FastFallbackException) {
+                        if (error.httpStatus != 403 || onForbiddenRefresh == null) throw error
+                        val refreshed = onForbiddenRefresh() as? FastPlan.Video ?: throw error
+                        activePlan = refreshed
+                        transfer(activePlan, fastDir, emitLine)
+                    }
+                    val container = activePlan.output.container
+                    val title = activePlan.info.title ?: spec.title
+                    val output = File(spec.workDir, sanitizeOutputFilename(title, activePlan.info.id, container.ext))
+                    staged = stagedOutputFile(fastDir, activePlan)
+                    emitLine("[sdpp] Merger started")
+                    val args = buildFfmpegMuxArgs(
+                        ffmpegPath, video, audio, staged, container, activePlan.encodeAudioToAac,
+                        audio != null || activePlan.video.acodec != null, spec.request?.embedMetadata == true,
+                        title, activePlan.info.uploader ?: spec.uploader, activePlan.info.webpageUrl ?: spec.url, spec.claimedAtUtc
+                    )
+                    if (mux(args) != 0 || !staged.isFile || staged.length() == 0L || !moveStagedOutput(staged, output)) {
+                        throw FastFallbackException("Mux failed")
+                    }
+                    fastDir.deleteRecursively()
+                    emitLine("[sdpp] Merger finished")
+                    File(spec.workDir, "outputs.txt").writeText(output.canonicalPath + "\n")
+                    File(spec.workDir, "playlist-index.txt").writeText("NA\n")
+                }
+                is FastPlan.Audio -> {
+                    var activePlan = plan
+                    val (audio, cover) = try {
+                        transfer(activePlan, fastDir, emitLine)
+                    } catch (error: FastFallbackException) {
+                        if (error.httpStatus != 403 || onForbiddenRefresh == null) throw error
+                        val refreshed = onForbiddenRefresh() as? FastPlan.Audio ?: throw error
+                        activePlan = refreshed
+                        transfer(activePlan, fastDir, emitLine)
+                    }
+                    val format = activePlan.output.format
+                    val title = activePlan.info.title ?: spec.title
+                    val output = File(
+                        spec.workDir,
+                        sanitizeOutputFilename(title, activePlan.info.id, format.ext, defaultStem = "audio")
+                    )
+                    staged = stagedOutputFile(fastDir, activePlan)
+                    emitLine("[sdpp] ExtractAudio started")
+                    val args = buildFfmpegAudioArgs(
+                        ffmpegPath, audio, cover, staged, format, activePlan.output.bitrateKbps,
+                        activePlan.audio.acodec, spec.request?.embedMetadata == true,
+                        title, activePlan.info.uploader ?: spec.uploader, activePlan.info.webpageUrl ?: spec.url
+                    )
+                    if (mux(args) != 0 || !staged.isFile || staged.length() == 0L || !moveStagedOutput(staged, output)) {
+                        throw FastFallbackException("ExtractAudio failed")
+                    }
+                    fastDir.deleteRecursively()
+                    emitLine("[sdpp] ExtractAudio finished")
+                    File(spec.workDir, "outputs.txt").writeText(output.canonicalPath + "\n")
+                    File(spec.workDir, "playlist-index.txt").writeText("NA\n")
+                }
             }
-            fastDir.deleteRecursively()
-            emitLine("[sdpp] Merger finished")
-            File(spec.workDir, "outputs.txt").writeText(output.canonicalPath + "\n")
-            File(spec.workDir, "playlist-index.txt").writeText("NA\n")
         } catch (error: CancellationException) {
             discardUnfinishedMux(staged)
             throw error
@@ -265,6 +473,117 @@ internal class FastDownloader(
             discardFastState(fastDir)
             throw error
         }
+    }
+
+    private fun stagedOutputFile(fastDir: File, plan: FastPlan): File = when (plan) {
+        is FastPlan.Video -> File(fastDir, "mux.${plan.output.container.ext}")
+        is FastPlan.Audio -> File(fastDir, "audio.${plan.output.format.ext}")
+    }
+
+    private fun moveStagedOutput(staged: File, output: File): Boolean = try {
+        Files.move(staged.toPath(), output.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        true
+    } catch (_: IOException) {
+        staged.renameTo(output)
+    }
+
+    internal suspend fun probeContentLength(stream: DirectStream): DirectStream? {
+        if (!stream.isDirectHttp) return null
+        val originalUrl = stream.url.toHttpUrlOrNull() ?: return null
+        val request = buildRangeRequest(stream, originalUrl, 0L, 0L)
+        val call = clientForStream(stream).newCall(request)
+        return try {
+            withContext(Dispatchers.IO) {
+                suspendCancellableCoroutine { continuation ->
+                    continuation.invokeOnCancellation { call.cancel() }
+                    call.enqueue(object : Callback {
+                        override fun onFailure(call: Call, e: IOException) {
+                            continuation.resumeWith(Result.failure(e))
+                        }
+
+                        override fun onResponse(call: Call, response: Response) {
+                            continuation.resumeWith(runCatching {
+                                response.use { res ->
+                                    if (res.code != 206) {
+                                        call.cancel()
+                                        return@use null
+                                    }
+                                    val range = parseContentRange(res.header("Content-Range"))
+                                    if (range == null || range.start != 0L || range.end != 0L || range.total <= 0L) {
+                                        call.cancel()
+                                        return@use null
+                                    }
+                                    if (!res.header("Content-Encoding", "identity").equals("identity", ignoreCase = true)) {
+                                        call.cancel()
+                                        return@use null
+                                    }
+                                    val body = res.body
+                                    if (body != null && body.contentLength() in 0L..1L) {
+                                        val _ = runCatching { body.bytes() }
+                                    } else {
+                                        call.cancel()
+                                    }
+                                    val finalUrl = res.request.url
+                                    val resolvedUrl = if (
+                                        finalUrl != originalUrl &&
+                                        finalUrl.scheme.equals(originalUrl.scheme, ignoreCase = true)
+                                    ) {
+                                        finalUrl.toString()
+                                    } else {
+                                        stream.url
+                                    }
+                                    stream.copy(contentLength = range.total, url = resolvedUrl)
+                                }
+                            })
+                        }
+                    })
+                }
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: IOException) {
+            null
+        }
+    }
+
+    internal suspend fun resolveUnknownLengths(
+        request: DownloadRequest,
+        cached: CachedExtraction
+    ): CachedExtraction {
+        val toProbe = when (val output = request.output) {
+            is OutputChoice.Video -> {
+                val pick = resolveVideoPick(request, cached) ?: return cached
+                val video = pick.videoId?.let(cached.streamsById::get) ?: return cached
+                val audio = pick.audioId?.let { cached.streamsById[it] ?: return cached }
+                if (!isFastStreamBaseEligible(video) || (audio != null && !isFastStreamBaseEligible(audio))) return cached
+                if (video.contentLength != null && video.contentLength <= 0L) return cached
+                if (audio != null && audio.contentLength != null && audio.contentLength <= 0L) return cached
+                if (audio?.formatId.equals(video.formatId, ignoreCase = true)) return cached
+                if (!isContainerCompatible(output, pick, video, audio)) return cached
+                listOfNotNull(
+                    video.takeIf { it.isDirectHttp && it.contentLength == null },
+                    audio?.takeIf { it.isDirectHttp && it.contentLength == null }
+                )
+            }
+            is OutputChoice.Audio -> {
+                val candidate = resolveAudioCandidate(request, cached) ?: return cached
+                if (candidate.audio.contentLength != null) return cached
+                listOf(candidate.audio)
+            }
+        }
+        if (toProbe.isEmpty()) return cached
+
+        val probed = if (toProbe.size == 1) {
+            listOfNotNull(probeContentLength(toProbe[0]))
+        } else {
+            coroutineScope {
+                toProbe.map { stream -> async { probeContentLength(stream) } }.awaitAll().filterNotNull()
+            }
+        }
+        if (probed.isEmpty()) return cached
+        val updated = HashMap(cached.streamsById)
+        for (stream in probed) updated[stream.formatId] = stream
+        return cached.copy(streamsById = updated)
     }
 
     private fun discardUnfinishedMux(stagedMuxOutput: File) {
@@ -298,85 +617,565 @@ internal class FastDownloader(
         }
     }
 
-    internal suspend fun transfer(plan: FastPlan, fastDir: File, emitLine: (String) -> Unit): Pair<File, File?> =
+    internal suspend fun transfer(plan: FastPlan.Video, fastDir: File, emitLine: (String) -> Unit): Pair<File, File?> {
+        val files = transferStreams(listOfNotNull(plan.video, plan.audio), fastDir, emitLine)
+        return files[0] to files.getOrNull(1)
+    }
+
+    internal suspend fun transfer(plan: FastPlan.Audio, fastDir: File, emitLine: (String) -> Unit): Pair<File, File?> =
         coroutineScope {
             fastDir.mkdirs()
-            val video = StreamProgress(plan.video)
-            val audio = plan.audio?.let(::StreamProgress)
-            val reporter = Reporter(listOfNotNull(video, audio), emitLine)
-            val reporting = launch(Dispatchers.IO) { reporter.run() }
-            try {
-                val sound = audio?.let { async(Dispatchers.IO) { downloadStream(it, fastDir, 2, reporter) } }
-                val picture = async(Dispatchers.IO) { downloadStream(video, fastDir, 6, reporter) }
-                val files = picture.await() to sound?.await()
-                reporter.close()
-                reporting.join()
-                files
-            } finally {
-                reporter.close()
-                if (!reporting.isCompleted) reporting.cancel()
+            val coverJob = plan.coverUrl?.let { url ->
+                async(Dispatchers.IO) { downloadCover(url, File(fastDir, "cover.img")) }
             }
+            val audioFile = transferStreams(listOf(plan.audio), fastDir, emitLine).single()
+            val coverFile = coverJob?.await()
+            audioFile to coverFile
         }
 
-    private suspend fun downloadStream(
-        progress: StreamProgress,
+    private suspend fun transferStreams(
+        directStreams: List<DirectStream>,
         fastDir: File,
-        workers: Int,
-        reporter: Reporter
-    ): File {
+        emitLine: (String) -> Unit
+    ): List<File> = coroutineScope {
+        fastDir.mkdirs()
+        val progresses = directStreams.map(::StreamProgress)
+        val reporter = Reporter(progresses, emitLine)
+        val reporting = launch(Dispatchers.IO) { reporter.run() }
+        val streams = ArrayList<StreamContext>(directStreams.size)
+        try {
+            for (progress in progresses) {
+                streams.add(openStreamContext(progress, fastDir, reporter))
+            }
+
+            runUnifiedTransfer(streams, reporter)
+
+            reporter.close()
+            reporting.join()
+            streams.map { it.partFile }
+        } finally {
+            for (stream in streams) stream.closeQuietly()
+            reporter.close()
+            if (!reporting.isCompleted) reporting.cancel()
+        }
+    }
+
+    private suspend fun downloadCover(coverUrl: String, dest: File): File {
+        val httpUrl = coverUrl.toHttpUrlOrNull() ?: throw FastFallbackException("Cover download failed")
+        val request = Request.Builder().url(httpUrl).build()
+        val call = client.newCall(request)
+        val tmp = File(dest.parentFile, "${dest.name}.tmp")
+        return try {
+            suspendCancellableCoroutine { continuation ->
+                continuation.invokeOnCancellation { call.cancel() }
+                continuation.resumeWith(runCatching {
+                    val response = call.execute()
+                    response.use { res ->
+                        if (!res.isSuccessful) throw FastFallbackException("Cover download failed")
+                        val body = res.body ?: throw FastFallbackException("Cover download failed")
+                        val declaredLength = body.contentLength()
+                        if (declaredLength == 0L || declaredLength > MAX_COVER_BYTES) {
+                            call.cancel()
+                            throw FastFallbackException("Cover download failed")
+                        }
+                        dest.parentFile?.mkdirs()
+                        var totalRead = 0L
+                        var moved = false
+                        val buffer = ByteArray(16 * 1024)
+                        val source = body.source()
+                        try {
+                            FileOutputStream(tmp).use { out ->
+                                while (true) {
+                                    continuation.context.ensureActive()
+                                    val count = source.read(buffer)
+                                    if (count < 0) break
+                                    if (count > 0) {
+                                        totalRead += count
+                                        if (totalRead > MAX_COVER_BYTES) {
+                                            call.cancel()
+                                            throw FastFallbackException("Cover download failed")
+                                        }
+                                        out.write(buffer, 0, count)
+                                    }
+                                }
+                            }
+                            if (totalRead == 0L) throw FastFallbackException("Cover download failed")
+                            Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                            moved = true
+                            dest
+                        } finally {
+                            if (!moved) tmp.delete()
+                        }
+                    }
+                })
+            }
+        } catch (error: CancellationException) {
+            tmp.delete()
+            throw error
+        } catch (error: FastFallbackException) {
+            tmp.delete()
+            throw error
+        } catch (_: IOException) {
+            tmp.delete()
+            currentCoroutineContext().ensureActive()
+            throw FastFallbackException("Cover download failed")
+        }
+    }
+
+    private fun openStreamContext(progress: StreamProgress, fastDir: File, reporter: Reporter): StreamContext {
         val id = progress.stream.formatId
         val total = progress.total
-        val chunks = planChunks(total)
+        val initialChunks = planInitialSegments(total)
         val part = File(fastDir, "stream-$id.part")
         val sidecar = File(fastDir, "stream-$id.chunks")
-        val header = "v1 $total ${chunks.size}"
-        val completed = readCompleted(sidecar, header, part.length() == total, chunks.indices)
-        progress.resumed = completed.sumOf { chunks[it].byteCount }
+        val partMatches = part.isFile && part.length() == total
+        val completed = readCompletedIntervals(sidecar, total, initialChunks, partMatches)
+        progress.resumed = completed.sumOf { it.byteCount }
         progress.done.set(progress.resumed)
         if (progress.resumed > 0) reporter.notify(progress)
 
-        val streamClient = if (progress.stream.cookies.isNotEmpty()) {
+        val streamClient = clientForStream(progress.stream)
+
+        val originalUrl = requireNotNull(progress.stream.url.toHttpUrlOrNull()) {
+            "Invalid stream URL"
+        }
+        val raf = RandomAccessFile(part, "rw")
+        try {
+            raf.setLength(total)
+            val sidecarOut = FileOutputStream(sidecar, true)
+            val stream = StreamContext(
+                progress = progress,
+                partFile = part,
+                raf = raf,
+                channel = raf.channel,
+                sidecarOut = sidecarOut,
+                streamClient = streamClient,
+                originalUrl = originalUrl
+            )
+            val pendingGroups = buildPendingGroups(stream, initialChunks, completed)
+            stream.initialGroups = pendingGroups
+            stream.uncommittedGroups = pendingGroups.size
+            return stream
+        } catch (error: Exception) {
+            val _ = runCatching { raf.close() }
+            throw error
+        }
+    }
+
+    private fun buildPendingGroups(
+        stream: StreamContext,
+        initialChunks: List<LongRange>,
+        completed: List<LongRange>
+    ): List<RangeGroup> {
+        val groups = ArrayList<RangeGroup>(initialChunks.size)
+        for (index in initialChunks.indices) {
+            val chunk = initialChunks[index]
+            val gaps = subtractIntervals(chunk, completed)
+            if (gaps.size == 1 && gaps[0] == chunk) {
+                groups.add(RangeGroup(stream, chunk.first, chunk.last, originalChunkIndex = index))
+            } else {
+                for (gap in gaps) {
+                    groups.add(RangeGroup(stream, gap.first, gap.last, originalChunkIndex = null))
+                }
+            }
+        }
+        return groups
+    }
+
+    private suspend fun runUnifiedTransfer(streams: List<StreamContext>, reporter: Reporter) = coroutineScope {
+        val scheduler = TransferScheduler(streams, reporter)
+        for (stream in streams) {
+            if (stream.uncommittedGroups == 0 && stream.markFinishedOnce()) {
+                reporter.finish(stream.progress)
+            }
+        }
+        val initialWorkers = scheduler.initialWorkerCount()
+        if (initialWorkers == 0) return@coroutineScope
+
+        val workersScope = this
+        fun spawnWorkers(count: Int) {
+            repeat(count) {
+                workersScope.launch(Dispatchers.IO) {
+                    runWorker(scheduler, reporter)
+                }
+            }
+        }
+
+        scheduler.reserveWorkers(initialWorkers)
+        spawnWorkers(initialWorkers)
+
+        val monitor = launch(Dispatchers.IO) {
+            while (!scheduler.isAllComplete()) {
+                delay(scheduler.nextSampleDelayMs())
+                val toSpawn = scheduler.sampleAndAdjustConcurrency()
+                if (toSpawn > 0) spawnWorkers(toSpawn)
+            }
+        }
+        scheduler.awaitCompletion()
+        monitor.cancel()
+    }
+
+    private suspend fun runWorker(scheduler: TransferScheduler, reporter: Reporter) {
+        val ioBuffer = ByteArray(IO_BUFFER_SIZE)
+        val ioByteBuffer = ByteBuffer.wrap(ioBuffer)
+        var active = true
+        try {
+            while (true) {
+                when (val work = scheduler.nextTask()) {
+                    WorkItem.Done -> {
+                        active = false
+                        return
+                    }
+                    is WorkItem.Execute -> {
+                        val yielded = try {
+                            executeAttempt(work.attempt, scheduler, reporter, ioBuffer, ioByteBuffer)
+                        } finally {
+                            scheduler.finishBusy()
+                        }
+                        if (yielded) {
+                            active = false
+                            return
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (active) scheduler.onWorkerAborted()
+        }
+    }
+
+    private suspend fun executeAttempt(
+        attempt: SpanAttempt,
+        scheduler: TransferScheduler,
+        reporter: Reporter,
+        ioBuffer: ByteArray,
+        ioByteBuffer: ByteBuffer
+    ): Boolean {
+        val group = attempt.group
+        val stream = group.stream
+        var retriedUnpinned = false
+        if (attempt.requestStart > 0L) attempt.confirmedRange = true
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            if (attempt.cancelledByScheduler || group.completed) return false
+
+            val curEnd = group.end
+            val reqStart = if (attempt.confirmedRange) {
+                maxOf(attempt.nextOffset, group.reportedUpTo)
+            } else {
+                attempt.requestStart
+            }
+            if (reqStart > curEnd) {
+                attempt.nextOffset = reqStart
+                scheduler.completeAttemptIfWinner(attempt, reporter)
+                return false
+            }
+            attempt.nextOffset = reqStart
+
+            val requestUrl = stream.activeUrl
+            val request = buildRangeRequest(stream.progress.stream, requestUrl, reqStart, curEnd)
+            val call = stream.streamClient.newCall(request)
+            if (!attempt.attachCall(call)) return false
+
+            try {
+                when (val outcome = executeHttpAttempt(call, attempt, requestUrl, reqStart, curEnd, scheduler, ioBuffer, ioByteBuffer)) {
+                    HttpOutcome.Completed -> {
+                        scheduler.completeAttemptIfWinner(attempt, reporter)
+                        return false
+                    }
+                    HttpOutcome.CancelledByScheduler -> return false
+                    is HttpOutcome.UnpinAndRetry -> {
+                        if (!retriedUnpinned && requestUrl != stream.originalUrl) {
+                            stream.unpin(requestUrl)
+                            retriedUnpinned = true
+                            continue
+                        }
+                        throw FastFallbackException("HTTP ${outcome.status}", outcome.status)
+                    }
+                    is HttpOutcome.RateLimited -> {
+                        scheduler.onRateLimit()
+                        if (attempt.cancelledByScheduler || group.completed) return false
+                        if (scheduler.tryYieldOnRateLimit(attempt)) return true
+                        if (attempt.isHedge && attempt.retryAttempt >= HEDGE_MAX_RETRIES) {
+                            scheduler.abandonHedge(attempt)
+                            return false
+                        }
+                        if (attempt.retryAttempt >= MAX_RETRIES) throw IOException("HTTP ${outcome.status}")
+                        sleepBackoff(attempt)
+                    }
+                }
+            } catch (error: IOException) {
+                if (attempt.cancelledByScheduler || group.completed) return false
+                currentCoroutineContext().ensureActive()
+                if (!retriedUnpinned && requestUrl != stream.originalUrl) {
+                    stream.unpin(requestUrl)
+                    retriedUnpinned = true
+                    continue
+                }
+                scheduler.onConnectionError()
+                if (attempt.isHedge && attempt.retryAttempt >= HEDGE_MAX_RETRIES) {
+                    scheduler.abandonHedge(attempt)
+                    return false
+                }
+                if (attempt.retryAttempt >= MAX_RETRIES) throw error
+                sleepBackoff(attempt)
+            } finally {
+                attempt.detachCall(call)
+            }
+        }
+    }
+
+    private suspend fun sleepBackoff(attempt: SpanAttempt) {
+        val backoffMs = minOf(MAX_BACKOFF_MS, INITIAL_BACKOFF_MS shl minOf(attempt.retryAttempt++, 7))
+        attempt.inBackoff = true
+        try {
+            withTimeoutOrNull(backoffMs) { attempt.cancelSignal.await() }
+        } finally {
+            attempt.inBackoff = false
+            attempt.lastProgressNs = System.nanoTime()
+        }
+    }
+
+    private fun clientForStream(stream: DirectStream): OkHttpClient =
+        if (stream.cookies.isNotEmpty()) {
             client.newBuilder().cookieJar(object : CookieJar {
                 override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) = Unit
                 override fun loadForRequest(url: HttpUrl): List<Cookie> =
-                    progress.stream.cookies.filter { it.matches(url) }
+                    stream.cookies.filter { it.matches(url) }
             }).build()
         } else {
             client
         }
 
-        RandomAccessFile(part, "rw").use { file ->
-            file.setLength(total)
-            val channel = file.channel
-            val queue = Channel<Int>(workers)
-            coroutineScope {
-                repeat(minOf(workers, chunks.size - completed.size)) {
-                    launch(Dispatchers.IO) {
-                        val buffer = ByteArray(64 * 1024)
-                        for (index in queue) {
-                            downloadChunk(streamClient, chunks[index], channel, buffer, progress, reporter)
-                            synchronized(sidecar) { sidecar.appendText("$index\n") }
-                        }
-                    }
-                }
-                for (index in chunks.indices) if (index !in completed) queue.send(index)
-                queue.close()
+    private fun buildRangeRequest(stream: DirectStream, url: HttpUrl, start: Long, end: Long): Request {
+        val hasScopedCookies = stream.cookies.isNotEmpty()
+        return Request.Builder().url(url).apply {
+            for ((name, value) in stream.headers) {
+                if (
+                    !name.equals("Range", true) &&
+                    !name.equals("Accept-Encoding", true) &&
+                    !(hasScopedCookies && name.equals("Cookie", true))
+                ) header(name, value)
             }
-        }
-        reporter.finish(progress)
-        return part
+            header("Range", "bytes=$start-$end")
+            header("Accept-Encoding", "identity")
+        }.build()
     }
 
-    private fun readCompleted(sidecar: File, header: String, partMatches: Boolean, indices: IntRange): Set<Int> {
+    private suspend fun executeHttpAttempt(
+        call: Call,
+        attempt: SpanAttempt,
+        requestUrl: HttpUrl,
+        reqStart: Long,
+        reqEnd: Long,
+        scheduler: TransferScheduler,
+        ioBuffer: ByteArray,
+        ioByteBuffer: ByteBuffer
+    ): HttpOutcome {
+        val group = attempt.group
+        val stream = group.stream
+        return suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            continuation.resumeWith(runCatching {
+                val response = call.execute()
+                var earlyClose = false
+                try {
+                    val code = response.code
+                    when (code) {
+                        206 -> {
+                            val expected = ContentRange(reqStart, reqEnd, stream.progress.total)
+                            if (parseContentRange(response.header("Content-Range")) != expected) {
+                                throw FastFallbackException("Invalid Content-Range")
+                            }
+                            if (!response.header("Content-Encoding", "identity").equals("identity", true)) {
+                                throw FastFallbackException("Encoded range")
+                            }
+                            attempt.confirmedRange = true
+                            val finalUrl = response.request.url
+                            if (finalUrl != requestUrl && finalUrl.scheme.equals(stream.originalUrl.scheme, ignoreCase = true)) {
+                                stream.activeUrl = finalUrl
+                            }
+                        }
+                        200 -> {
+                            if (reqStart != 0L || reqEnd != stream.progress.total - 1L) {
+                                throw FastFallbackException("Server ignored Range")
+                            }
+                            if (!response.header("Content-Encoding", "identity").equals("identity", true)) {
+                                throw FastFallbackException("Encoded range")
+                            }
+                        }
+                        429, in 500..599 -> return@runCatching HttpOutcome.RateLimited(code)
+                        403, 404, 410 -> return@runCatching HttpOutcome.UnpinAndRetry(code)
+                        else -> throw FastFallbackException("HTTP $code", code)
+                    }
+
+                    val source = requireNotNull(response.body).source()
+                    attempt.currentRequestEnd = reqEnd
+                    var writeOffset = reqStart
+                    var buffered = 0
+                    var lastFlushNs = System.nanoTime()
+                    var truncatedEarly = false
+                    var cancelledEarly = false
+
+                    fun flushBuffer(limitEnd: Long): Boolean {
+                        if (buffered == 0) return writeOffset > limitEnd
+                        val allowed = minOf(buffered.toLong(), (limitEnd - writeOffset + 1L).coerceAtLeast(0L)).toInt()
+                        if (allowed > 0) {
+                            ioByteBuffer.limit(allowed)
+                            ioByteBuffer.position(0)
+                            while (ioByteBuffer.hasRemaining()) {
+                                stream.channel.write(ioByteBuffer, writeOffset + ioByteBuffer.position())
+                            }
+                            writeOffset += allowed
+                            scheduler.recordProgress(attempt, writeOffset)
+                        }
+                        buffered = 0
+                        lastFlushNs = System.nanoTime()
+                        return writeOffset > limitEnd
+                    }
+
+                    while (true) {
+                        continuation.context.ensureActive()
+                        if (attempt.cancelledByScheduler || group.completed) {
+                            cancelledEarly = true
+                            earlyClose = true
+                            call.cancel()
+                            break
+                        }
+                        val curEnd = group.end
+                        val remaining = curEnd - (writeOffset + buffered) + 1L
+                        if (remaining <= 0L) {
+                            flushBuffer(curEnd)
+                            if (curEnd < reqEnd) {
+                                truncatedEarly = true
+                                earlyClose = true
+                                call.cancel()
+                            }
+                            break
+                        }
+                        val maxRead = minOf((ioBuffer.size - buffered).toLong(), remaining).toInt()
+                        val count = source.read(ioBuffer, buffered, maxRead)
+                        if (count < 0) {
+                            val latestEnd = group.end
+                            flushBuffer(latestEnd)
+                            if (writeOffset > latestEnd) break
+                            throw IOException("Incomplete range")
+                        }
+                        if (count > 0) {
+                            scheduler.recordNetworkBytes(count.toLong())
+                            buffered += count
+                            val latestEnd = group.end
+                            val nowNs = System.nanoTime()
+                            val hitEnd = writeOffset + buffered > latestEnd
+                            if (buffered >= IO_BUFFER_SIZE || hitEnd ||
+                                (buffered >= FLUSH_MIN_BYTES && nowNs - lastFlushNs >= FLUSH_INTERVAL_NS)
+                            ) {
+                                if (flushBuffer(latestEnd)) {
+                                    if (latestEnd < reqEnd) {
+                                        truncatedEarly = true
+                                        earlyClose = true
+                                        call.cancel()
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+
+                    if (cancelledEarly) return@runCatching HttpOutcome.CancelledByScheduler
+                    if (!truncatedEarly) {
+                        val finalEnd = group.end
+                        if (writeOffset <= finalEnd) throw IOException("Incomplete range")
+                        if (finalEnd == reqEnd && !source.exhausted()) {
+                            throw FastFallbackException("Oversized range")
+                        }
+                    }
+                    HttpOutcome.Completed
+                } finally {
+                    if (earlyClose) {
+                        val _ = runCatching { response.close() }
+                    } else {
+                        response.close()
+                    }
+                }
+            })
+        }
+    }
+
+    private fun readCompletedIntervals(
+        sidecar: File,
+        total: Long,
+        initialChunks: List<LongRange>,
+        partMatches: Boolean
+    ): List<LongRange> {
+        val expectedHeader = "v1 $total ${initialChunks.size}"
         if (partMatches && sidecar.isFile) {
             val text = sidecar.readText()
-            if (text.startsWith("$header\n")) {
-                val complete = truncateUnterminatedTrailingLine(sidecar, text)
-                return complete.lineSequence().drop(1).mapNotNull { it.toIntOrNull() }.filter { it in indices }.toSet()
+            val firstNewline = text.indexOf('\n')
+            if (firstNewline > 0) {
+                val headerLine = text.substring(0, firstNewline)
+                val indexChunks = resolveHeaderChunks(headerLine, total, initialChunks)
+                if (indexChunks != null) {
+                    val complete = truncateUnterminatedTrailingLine(sidecar, text)
+                    val parsed = complete.lineSequence()
+                        .drop(1)
+                        .mapNotNull { parseSidecarInterval(it, total, indexChunks) }
+                        .toList()
+                    val merged = mergeIntervals(parsed)
+                    if (headerLine != expectedHeader) {
+                        rewriteSidecar(sidecar, expectedHeader, initialChunks, merged)
+                    }
+                    return merged
+                }
             }
         }
-        sidecar.writeText("$header\n")
-        return emptySet()
+        sidecar.writeText("$expectedHeader\n")
+        return emptyList()
+    }
+
+    private fun resolveHeaderChunks(
+        headerLine: String,
+        total: Long,
+        initialChunks: List<LongRange>
+    ): List<LongRange>? {
+        if (headerLine == "v1 $total ${initialChunks.size}") return initialChunks
+        if (total > 16L shl 20) {
+            val legacy = planChunks(total, 4L shl 20)
+            if (headerLine == "v1 $total ${legacy.size}") return legacy
+        }
+        return null
+    }
+
+    private fun rewriteSidecar(
+        sidecar: File,
+        header: String,
+        initialChunks: List<LongRange>,
+        merged: List<LongRange>
+    ) {
+        val byRange = HashMap<LongRange, Int>(initialChunks.size)
+        for (i in initialChunks.indices) byRange[initialChunks[i]] = i
+        val text = buildString {
+            append(header).append('\n')
+            for (interval in merged) {
+                val index = byRange[interval]
+                if (index != null) append(index).append('\n')
+                else append(interval.first).append('-').append(interval.last).append('\n')
+            }
+        }
+        sidecar.writeText(text)
+    }
+
+    private fun parseSidecarInterval(line: String, total: Long, indexChunks: List<LongRange>): LongRange? {
+        val dash = line.indexOf('-')
+        if (dash < 0) {
+            val index = line.toIntOrNull() ?: return null
+            return indexChunks.getOrNull(index)
+        }
+        val start = line.substring(0, dash).toLongOrNull() ?: return null
+        val end = line.substring(dash + 1).toLongOrNull() ?: return null
+        if (start < 0L || start > end || end >= total) return null
+        return start..end
     }
 
     private fun truncateUnterminatedTrailingLine(sidecar: File, text: String): String {
@@ -385,92 +1184,692 @@ internal class FastDownloader(
         return complete
     }
 
-    private suspend fun downloadChunk(
-        streamClient: OkHttpClient,
-        range: LongRange,
-        file: FileChannel,
-        buffer: ByteArray,
-        progress: StreamProgress,
-        reporter: Reporter
-    ) {
-        val hasScopedCookies = progress.stream.cookies.isNotEmpty()
-        val request = Request.Builder().url(progress.stream.url).apply {
-            for ((name, value) in progress.stream.headers) {
-                if (
-                    !name.equals("Range", true) &&
-                    !name.equals("Accept-Encoding", true) &&
-                    !(hasScopedCookies && name.equals("Cookie", true))
-                ) header(name, value)
-            }
-            header("Range", "bytes=${range.first}-${range.last}")
-            header("Accept-Encoding", "identity")
-        }.build()
+    private sealed interface HttpOutcome {
+        data object Completed : HttpOutcome
+        data object CancelledByScheduler : HttpOutcome
+        data class UnpinAndRetry(val status: Int) : HttpOutcome
+        data class RateLimited(val status: Int) : HttpOutcome
+    }
 
-        var attempt = 0
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            var written = 0L
-            try {
-                val call = streamClient.newCall(request)
-                suspendCancellableCoroutine<Unit> { continuation ->
-                    continuation.invokeOnCancellation { call.cancel() }
-                    continuation.resumeWith(runCatching {
-                        call.execute().use { response ->
-                            validate(response, range, progress.total)
-                            val input = requireNotNull(response.body).byteStream()
-                            while (true) {
-                                continuation.context.ensureActive()
-                                val count = input.read(buffer)
-                                if (count < 0) break
-                                if (written + count > range.byteCount) throw FastFallbackException("Oversized range")
-                                val bytes = ByteBuffer.wrap(buffer, 0, count)
-                                while (bytes.hasRemaining()) {
-                                    file.write(bytes, range.first + written + bytes.position())
-                                }
-                                written += count
-                                if (progress.done.getAndAdd(count.toLong()) == 0L) reporter.notify(progress)
-                            }
-                            if (written != range.byteCount) throw IOException("Incomplete range")
-                        }
-                    })
-                }
-                return
-            } catch (error: IOException) {
-                progress.done.addAndGet(-written)
-                currentCoroutineContext().ensureActive()
-                if (attempt >= 30) throw error
-                delay(minOf(20_000L, 1_000L shl minOf(attempt, 5)))
-                attempt++
+    private sealed interface WorkItem {
+        data object Done : WorkItem
+        data class Execute(val attempt: SpanAttempt) : WorkItem
+    }
+
+    private class StreamContext(
+        val progress: StreamProgress,
+        val partFile: File,
+        val raf: RandomAccessFile,
+        val channel: FileChannel,
+        val sidecarOut: FileOutputStream,
+        val streamClient: OkHttpClient,
+        val originalUrl: HttpUrl
+    ) {
+        val sidecarLock = Any()
+        @Volatile var activeUrl: HttpUrl = originalUrl
+        var initialGroups: List<RangeGroup> = emptyList()
+        var uncommittedGroups: Int = 0
+        private val finishNotified = AtomicBoolean(false)
+
+        fun unpin(failedUrl: HttpUrl) {
+            synchronized(this) {
+                if (activeUrl == failedUrl) activeUrl = originalUrl
             }
+        }
+
+        fun markFinishedOnce(): Boolean = finishNotified.compareAndSet(false, true)
+
+        fun closeQuietly() {
+            val _ = runCatching { sidecarOut.close() }
+            val _ = runCatching { raf.close() }
         }
     }
 
-    private fun validate(response: Response, range: LongRange, total: Long) {
-        when (val code = response.code) {
-            206 -> if (parseContentRange(response.header("Content-Range")) != ContentRange(range.first, range.last, total)) {
-                throw FastFallbackException("Invalid Content-Range")
+    private class RangeGroup(
+        val stream: StreamContext,
+        val start: Long,
+        @Volatile var end: Long,
+        var originalChunkIndex: Int?,
+        val initialEnd: Long = end,
+        val parentGroup: RangeGroup? = null,
+        val parentOriginalChunkIndex: Int? = null
+    ) {
+        @Volatile var reportedUpTo: Long = start
+        @Volatile var completed: Boolean = false
+        var hedged: Boolean = false
+        val attempts = ArrayList<SpanAttempt>(2)
+    }
+
+    private class SpanAttempt(
+        val group: RangeGroup,
+        val requestStart: Long,
+        val isHedge: Boolean
+    ) {
+        @Volatile var nextOffset: Long = requestStart
+        @Volatile var currentRequestEnd: Long = -1L
+        val startedNs: Long = System.nanoTime()
+        @Volatile var lastProgressNs: Long = startedNs
+        @Volatile var cancelledByScheduler: Boolean = false
+        @Volatile var inBackoff: Boolean = false
+        var confirmedRange: Boolean = false
+        var retryAttempt: Int = 0
+        val cancelSignal = CompletableDeferred<Unit>()
+        private var activeCall: Call? = null
+
+        fun attachCall(call: Call): Boolean = synchronized(this) {
+            if (cancelledByScheduler) {
+                call.cancel()
+                return false
             }
-            200 -> if (range.first != 0L || range.last != total - 1) throw FastFallbackException("Server ignored Range")
-            429, in 500..599 -> throw IOException("HTTP $code")
-            else -> throw FastFallbackException("HTTP $code")
+            activeCall = call
+            true
         }
-        if (!response.header("Content-Encoding", "identity").equals("identity", true)) {
-            throw FastFallbackException("Encoded range")
+
+        fun detachCall(call: Call) {
+            synchronized(this) {
+                if (activeCall === call) activeCall = null
+            }
+        }
+
+        fun cancelFromScheduler() {
+            val toCancel: Call?
+            synchronized(this) {
+                cancelledByScheduler = true
+                toCancel = activeCall
+                activeCall = null
+            }
+            cancelSignal.complete(Unit)
+            toCancel?.cancel()
+        }
+    }
+
+    private enum class ScalePhase { WARMUP, PROBING, SETTLED }
+
+    private data class CommitRecord(
+        val stream: StreamContext,
+        val start: Long,
+        val end: Long,
+        val chunkIndex: Int?
+    )
+
+    private class TransferScheduler(
+        private val streams: List<StreamContext>,
+        private val reporter: Reporter
+    ) {
+        private val lock = Any()
+        private val pendingQueue = buildInitialQueue(streams)
+        private val activeGroups = ArrayList<RangeGroup>(MAX_WORKERS)
+        private val allDone = CompletableDeferred<Unit>()
+        private var waiterSignal = CompletableDeferred<Unit>()
+
+        private val totalTransferTarget: Long = streams.sumOf { it.progress.total - it.progress.resumed }
+        private val totalTransferBytes = AtomicLong()
+        private val observedNetworkBytes = LongAdder()
+        private val firstByteNs = AtomicLong(0L)
+
+        private val initialTarget = if (streams.size > 1) INITIAL_WORKERS_WITH_AUDIO else INITIAL_WORKERS_VIDEO_ONLY
+        private var targetWorkers = minOf(initialTarget, pendingQueue.size)
+        private var activeWorkers = 0
+        private var busyWorkers = 0
+        private var rateLimitCap = MAX_WORKERS
+        private var phase = ScalePhase.WARMUP
+        private var lastSampleBytes = 0L
+        private var lastSampleNs = 0L
+        private var priorTarget = targetWorkers
+        private var priorLevelRate = 0.0
+        private var bestRate = 0.0
+        private var errorsInWindow = 0
+        private var lastRateLimitDropNs = 0L
+        private var warmupSettled = false
+
+        fun initialWorkerCount(): Int = synchronized(lock) { targetWorkers }
+
+        fun reserveWorkers(count: Int) {
+            synchronized(lock) { activeWorkers += count }
+        }
+
+        fun isAllComplete(): Boolean = synchronized(lock) { isAllCompleteLocked() }
+
+        fun nextSampleDelayMs(): Long = synchronized(lock) {
+            if (warmupSettled) SAMPLE_INTERVAL_MS else WARMUP_POLL_INTERVAL_MS
+        }
+
+        suspend fun awaitCompletion() {
+            allDone.await()
+        }
+
+        fun onWorkerAborted() {
+            synchronized(lock) {
+                if (activeWorkers > 0) activeWorkers--
+                signalWaitersLocked()
+            }
+        }
+
+        fun recordNetworkBytes(count: Long) {
+            if (firstByteNs.get() == 0L) {
+                firstByteNs.compareAndSet(0L, System.nanoTime())
+            }
+            observedNetworkBytes.add(count)
+        }
+
+        fun recordProgress(attempt: SpanAttempt, newOffset: Long) {
+            val group = attempt.group
+            val nowNs = System.nanoTime()
+            var notifyStream: StreamProgress? = null
+            synchronized(lock) {
+                attempt.nextOffset = newOffset
+                attempt.lastProgressNs = nowNs
+                val effectiveEnd = minOf(newOffset, group.end + 1L)
+                val delta = effectiveEnd - group.reportedUpTo
+                if (delta > 0L) {
+                    group.reportedUpTo = effectiveEnd
+                    val prev = group.stream.progress.done.getAndAdd(delta)
+                    if (prev == 0L) notifyStream = group.stream.progress
+                    totalTransferBytes.addAndGet(delta)
+                }
+            }
+            notifyStream?.let(reporter::notify)
+        }
+
+        fun finishBusy() {
+            synchronized(lock) {
+                busyWorkers = (busyWorkers - 1).coerceAtLeast(0)
+            }
+        }
+
+        fun completeAttemptIfWinner(attempt: SpanAttempt, reporter: Reporter) {
+            val group = attempt.group
+            var commit: CommitRecord? = null
+            var losers: List<SpanAttempt> = emptyList()
+            synchronized(lock) {
+                if (group.completed || attempt.nextOffset <= group.end) return
+                group.completed = true
+                activeGroups.remove(group)
+                commit = CommitRecord(group.stream, group.start, group.end, group.originalChunkIndex)
+                if (group.attempts.size > 1) {
+                    losers = group.attempts.filter { it !== attempt }
+                }
+            }
+            for (loser in losers) loser.cancelFromScheduler()
+            val record = commit ?: return
+            val line = if (record.chunkIndex != null) "${record.chunkIndex}\n" else "${record.start}-${record.end}\n"
+            synchronized(record.stream.sidecarLock) {
+                record.stream.sidecarOut.write(line.toByteArray(Charsets.US_ASCII))
+            }
+            val streamFinished = synchronized(lock) {
+                record.stream.uncommittedGroups--
+                record.stream.uncommittedGroups == 0 && record.stream.markFinishedOnce()
+            }
+            if (streamFinished) reporter.finish(record.stream.progress)
+            synchronized(lock) {
+                if (isAllCompleteLocked()) allDone.complete(Unit)
+                signalWaitersLocked()
+            }
+        }
+
+        fun onRateLimit() {
+            synchronized(lock) {
+                errorsInWindow++
+                val nowNs = System.nanoTime()
+                if (nowNs - lastRateLimitDropNs >= RATE_LIMIT_COOLDOWN_NS || targetWorkers > rateLimitCap) {
+                    val reduced = maxOf(MIN_WORKERS, activeWorkers - 2)
+                    rateLimitCap = minOf(rateLimitCap, reduced)
+                    targetWorkers = minOf(targetWorkers, rateLimitCap)
+                    phase = ScalePhase.SETTLED
+                    lastRateLimitDropNs = nowNs
+                    signalWaitersLocked()
+                }
+            }
+        }
+
+        fun onConnectionError() {
+            synchronized(lock) { errorsInWindow++ }
+        }
+
+        fun tryYieldOnRateLimit(attempt: SpanAttempt): Boolean = synchronized(lock) {
+            if (activeWorkers <= targetWorkers || activeWorkers <= 1) return false
+            val group = attempt.group
+            if (attempt.isHedge) {
+                group.attempts.remove(attempt)
+                group.hedged = false
+            } else if (!group.completed && group.attempts.size == 1) {
+                val parent = group.parentGroup
+                val parentPrimary = parent?.attempts?.firstOrNull()
+                val canUnbisect = parent != null &&
+                    parentPrimary != null &&
+                    group.reportedUpTo == group.start &&
+                    !parent.completed &&
+                    parent in activeGroups &&
+                    parent.end == group.start - 1L &&
+                    !parentPrimary.cancelledByScheduler &&
+                    parentPrimary.currentRequestEnd >= group.end &&
+                    parent.end - parentPrimary.nextOffset >= IO_BUFFER_SIZE
+                if (canUnbisect) {
+                    parent.end = group.end
+                    if (group.parentOriginalChunkIndex != null && parent.end == parent.initialEnd) {
+                        parent.originalChunkIndex = group.parentOriginalChunkIndex
+                    }
+                    activeGroups.remove(group)
+                    group.attempts.clear()
+                    group.stream.uncommittedGroups--
+                } else {
+                    activeGroups.remove(group)
+                    group.attempts.clear()
+                    pendingQueue.addFirst(group)
+                }
+            } else {
+                group.attempts.remove(attempt)
+            }
+            activeWorkers--
+            signalWaitersLocked()
+            true
+        }
+
+        fun abandonHedge(attempt: SpanAttempt) {
+            synchronized(lock) {
+                attempt.group.attempts.remove(attempt)
+                attempt.group.hedged = false
+                signalWaitersLocked()
+            }
+        }
+
+        fun sampleAndAdjustConcurrency(): Int = synchronized(lock) {
+            if (isAllCompleteLocked()) return 0
+            val started = firstByteNs.get()
+            if (started == 0L) return 0
+            val nowNs = System.nanoTime()
+            if (!warmupSettled) {
+                if (nowNs - started < WARMUP_SETTLE_NS) return 0
+                warmupSettled = true
+                lastSampleBytes = observedNetworkBytes.sum()
+                lastSampleNs = nowNs
+                errorsInWindow = 0
+                return 0
+            }
+            val elapsedNs = nowNs - lastSampleNs
+            if (elapsedNs < MIN_SAMPLE_ELAPSED_NS) return 0
+            val netBytesNow = observedNetworkBytes.sum()
+            val deltaBytes = netBytesNow - lastSampleBytes
+            lastSampleBytes = netBytesNow
+            lastSampleNs = nowNs
+
+            val hadErrors = errorsInWindow > 0
+            errorsInWindow = 0
+
+            val remainingBytes = (totalTransferTarget - maxOf(totalTransferBytes.get(), netBytesNow)).coerceAtLeast(0L)
+            if (remainingBytes < SCALE_MIN_REMAINING_BYTES) return 0
+
+            val rate = deltaBytes * 1e9 / elapsedNs
+            if (rate <= 0.0) return 0
+            val estRemainingSec = remainingBytes / rate
+
+            when (phase) {
+                ScalePhase.WARMUP -> {
+                    if (hadErrors || estRemainingSec < MIN_SCALE_ETA_SEC) {
+                        phase = ScalePhase.SETTLED
+                        return 0
+                    }
+                    priorTarget = targetWorkers
+                    priorLevelRate = rate
+                    bestRate = maxOf(bestRate, rate)
+                    if (targetWorkers < rateLimitCap && hasScalableWorkLocked()) {
+                        targetWorkers = minOf(rateLimitCap, targetWorkers + 2)
+                        phase = ScalePhase.PROBING
+                    } else {
+                        phase = ScalePhase.SETTLED
+                    }
+                }
+                ScalePhase.PROBING -> {
+                    if (hadErrors) {
+                        phase = ScalePhase.SETTLED
+                        return 0
+                    }
+                    if (rate > bestRate) bestRate = rate
+                    val workerRatio = if (priorTarget > 0) targetWorkers.toDouble() / priorTarget else 1.0
+                    val gain = if (priorLevelRate > 0.0) rate / priorLevelRate - 1.0 else 0.0
+                    val efficiency = if (workerRatio > 1.0) gain / (workerRatio - 1.0) else 0.0
+
+                    if (efficiency >= PROBE_EFFICIENCY_MIN && gain >= PROBE_GAIN_MIN) {
+                        val step = if (efficiency >= FAST_RAMP_EFFICIENCY && targetWorkers < 12) 4 else 2
+                        priorTarget = targetWorkers
+                        priorLevelRate = rate
+                        if (estRemainingSec >= MIN_SCALE_ETA_SEC && targetWorkers < rateLimitCap && hasScalableWorkLocked()) {
+                            targetWorkers = minOf(rateLimitCap, targetWorkers + step)
+                        } else {
+                            phase = ScalePhase.SETTLED
+                        }
+                    } else if (rate < priorLevelRate * PROBE_REVERT_RATIO && targetWorkers > initialTarget) {
+                        targetWorkers = maxOf(initialTarget, priorTarget)
+                        phase = ScalePhase.SETTLED
+                        signalWaitersLocked()
+                    } else {
+                        phase = ScalePhase.SETTLED
+                    }
+                }
+                ScalePhase.SETTLED -> {
+                    if (rate > bestRate) bestRate = rate
+                }
+            }
+
+            val toSpawn = (targetWorkers - activeWorkers).coerceAtLeast(0)
+            if (toSpawn > 0) activeWorkers += toSpawn
+            toSpawn
+        }
+
+        suspend fun nextTask(): WorkItem {
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                var signal: CompletableDeferred<Unit>? = null
+                var waitMs = 0L
+                synchronized(lock) {
+                    if (isAllCompleteLocked()) {
+                        activeWorkers--
+                        return WorkItem.Done
+                    }
+                    if (activeWorkers > targetWorkers && activeWorkers > 1) {
+                        activeWorkers--
+                        return WorkItem.Done
+                    }
+                    val pending = pendingQueue.pollFirst()
+                    if (pending != null) {
+                        activeGroups.add(pending)
+                        busyWorkers++
+                        return WorkItem.Execute(startAttemptLocked(pending, pending.reportedUpTo, isHedge = false))
+                    }
+                    val nowNs = System.nanoTime()
+                    val stalledTail = tryHedgeLocked(nowNs, onlyStalledSmall = true)
+                    if (stalledTail != null) {
+                        busyWorkers++
+                        return WorkItem.Execute(stalledTail)
+                    }
+                    val bisected = tryBisectLocked(nowNs)
+                    if (bisected != null) {
+                        busyWorkers++
+                        return WorkItem.Execute(bisected)
+                    }
+                    val hedged = tryHedgeLocked(nowNs, onlyStalledSmall = false)
+                    if (hedged != null) {
+                        busyWorkers++
+                        return WorkItem.Execute(hedged)
+                    }
+                    signal = waiterSignal
+                    waitMs = nextHedgeDelayMsLocked(nowNs)
+                }
+                withTimeoutOrNull(waitMs) { signal!!.await() }
+            }
+        }
+
+        private fun startAttemptLocked(group: RangeGroup, reqStart: Long, isHedge: Boolean): SpanAttempt {
+            val attempt = SpanAttempt(group, reqStart, isHedge)
+            group.attempts.add(attempt)
+            return attempt
+        }
+
+        private fun tryBisectLocked(nowNs: Long): SpanAttempt? {
+            var bestGroup: RangeGroup? = null
+            var bestRemaining = BISECT_MIN_REMAINING - 1L
+            var bestBase = 0L
+
+            for (group in activeGroups) {
+                if (group.completed || group.hedged) continue
+                val primary = group.attempts.firstOrNull() ?: continue
+                val base = maxOf(group.reportedUpTo, group.attempts.maxOfOrNull { it.nextOffset } ?: group.start)
+                val remaining = group.end - base + 1L
+                if (remaining < BISECT_MIN_REMAINING) continue
+                val elapsedNs = (nowNs - primary.startedNs).coerceAtLeast(1L)
+                if (elapsedNs < BISECT_MIN_AGE_NS) continue
+                val attemptBytes = (primary.nextOffset - primary.requestStart).coerceAtLeast(0L)
+                if (attemptBytes > 0L) {
+                    val rate = attemptBytes * 1e9 / elapsedNs
+                    if (rate > 1.0 && remaining / rate < BISECT_MIN_ETA_SEC) continue
+                }
+                if (remaining > bestRemaining) {
+                    bestRemaining = remaining
+                    bestGroup = group
+                    bestBase = base
+                }
+            }
+            val target = bestGroup ?: return null
+            val rawMid = bestBase + bestRemaining / 2L
+            val alignedDown = rawMid and -BISECT_ALIGNMENT
+            val alignedUp = (rawMid + BISECT_ALIGNMENT - 1L) and -BISECT_ALIGNMENT
+            val mid = when {
+                alignedDown - bestBase >= BISECT_MIN_HALF && target.end - alignedDown + 1L >= BISECT_MIN_HALF -> alignedDown
+                alignedUp - bestBase >= BISECT_MIN_HALF && target.end - alignedUp + 1L >= BISECT_MIN_HALF -> alignedUp
+                else -> return null
+            }
+            val stolenEnd = target.end
+            val savedChunkIndex = target.originalChunkIndex
+            target.end = mid - 1L
+            target.originalChunkIndex = null
+
+            val stolenGroup = RangeGroup(
+                stream = target.stream,
+                start = mid,
+                end = stolenEnd,
+                originalChunkIndex = null,
+                parentGroup = target,
+                parentOriginalChunkIndex = savedChunkIndex
+            )
+            target.stream.uncommittedGroups++
+            activeGroups.add(stolenGroup)
+            return startAttemptLocked(stolenGroup, mid, isHedge = false)
+        }
+
+        private fun tryHedgeLocked(nowNs: Long, onlyStalledSmall: Boolean): SpanAttempt? {
+            var candidate: RangeGroup? = null
+            var worstScore = -1.0
+
+            for (group in activeGroups) {
+                if (group.completed || group.hedged) continue
+                val primary = group.attempts.firstOrNull() ?: continue
+                if (primary.inBackoff) continue
+                val hedgeStart = group.reportedUpTo
+                val remaining = group.end - hedgeStart + 1L
+                if (remaining <= 0L) continue
+
+                val idleNs = nowNs - primary.lastProgressNs
+                val stalled = idleNs >= STALL_HEDGE_NS
+                if (onlyStalledSmall) {
+                    if (!stalled || remaining >= BISECT_MIN_REMAINING) continue
+                    val score = idleNs.toDouble()
+                    if (score > worstScore) {
+                        worstScore = score
+                        candidate = group
+                    }
+                    continue
+                }
+
+                if (stalled) {
+                    val score = 1e15 + idleNs.toDouble()
+                    if (score > worstScore) {
+                        worstScore = score
+                        candidate = group
+                    }
+                    continue
+                }
+
+                val elapsedNs = nowNs - primary.startedNs
+                if (elapsedNs < SLOW_HEDGE_MIN_AGE_NS) continue
+                val attemptBytes = (primary.nextOffset - primary.requestStart).coerceAtLeast(0L)
+                if (attemptBytes <= 0L) continue
+
+                val attemptRate = attemptBytes * 1e9 / elapsedNs
+                val estRemainingSec = if (attemptRate > 1.0) remaining / attemptRate else Double.POSITIVE_INFINITY
+                val streamDownloaded = (group.stream.progress.done.get() - group.stream.progress.resumed).coerceAtLeast(0L)
+                val streamElapsedNs = (nowNs - group.stream.progress.started).coerceAtLeast(1_000_000L)
+                val streamRate = streamDownloaded * 1e9 / streamElapsedNs
+
+                val isSlowPeer = streamRate > 0.0 &&
+                    attemptRate < streamRate * SLOW_PEER_RATE_RATIO &&
+                    estRemainingSec >= SLOW_PEER_MIN_ETA_SEC
+                val isLongTail = estRemainingSec >= LONG_TAIL_ETA_SEC
+
+                if (isSlowPeer || isLongTail) {
+                    val score = estRemainingSec.coerceAtMost(1e12)
+                    if (score > worstScore) {
+                        worstScore = score
+                        candidate = group
+                    }
+                }
+            }
+
+            val target = candidate ?: return null
+            target.hedged = true
+            return startAttemptLocked(target, target.reportedUpTo, isHedge = true)
+        }
+
+        private fun nextHedgeDelayMsLocked(nowNs: Long): Long {
+            var soonestNs = Long.MAX_VALUE
+            for (group in activeGroups) {
+                if (group.completed || group.hedged) continue
+                val primary = group.attempts.firstOrNull() ?: continue
+                if (primary.inBackoff) {
+                    soonestNs = minOf(soonestNs, 250_000_000L)
+                    continue
+                }
+                val base = maxOf(group.reportedUpTo, group.attempts.maxOfOrNull { it.nextOffset } ?: group.start)
+                val remaining = group.end - base + 1L
+                if (remaining >= BISECT_MIN_REMAINING) {
+                    val untilBisect = (BISECT_MIN_AGE_NS - (nowNs - primary.startedNs)).coerceAtLeast(50_000_000L)
+                    soonestNs = minOf(soonestNs, untilBisect)
+                }
+                val untilStall = (STALL_HEDGE_NS - (nowNs - primary.lastProgressNs)).coerceAtLeast(50_000_000L)
+                val untilSlow = (SLOW_HEDGE_MIN_AGE_NS - (nowNs - primary.startedNs)).coerceAtLeast(50_000_000L)
+                soonestNs = minOf(soonestNs, untilStall, untilSlow)
+            }
+            if (soonestNs == Long.MAX_VALUE) return 5_000L
+            return (soonestNs / 1_000_000L).coerceIn(50L, 250L)
+        }
+
+        private fun hasScalableWorkLocked(): Boolean {
+            if (pendingQueue.isNotEmpty()) return true
+            for (group in activeGroups) {
+                if (group.completed || group.hedged) continue
+                val base = maxOf(group.reportedUpTo, group.attempts.maxOfOrNull { it.nextOffset } ?: group.start)
+                if (group.end - base + 1L >= BISECT_MIN_REMAINING) return true
+            }
+            return false
+        }
+
+        private fun isAllCompleteLocked(): Boolean = streams.all { it.uncommittedGroups == 0 }
+
+        private fun signalWaitersLocked() {
+            val current = waiterSignal
+            waiterSignal = CompletableDeferred()
+            current.complete(Unit)
         }
     }
 
     private companion object {
+        const val IO_BUFFER_SIZE = 256 * 1024
+        const val FLUSH_MIN_BYTES = 16 * 1024
+        const val FLUSH_INTERVAL_NS = 250_000_000L
+
+        const val INITIAL_WORKERS_VIDEO_ONLY = 6
+        const val INITIAL_WORKERS_WITH_AUDIO = 8
+        const val MIN_WORKERS = 2
+        const val MAX_WORKERS = 16
+
+        const val BISECT_MIN_REMAINING = 1L shl 20
+        const val BISECT_MIN_HALF = 512L shl 10
+        const val BISECT_ALIGNMENT = 4096L
+        const val BISECT_MIN_AGE_NS = 250_000_000L
+        const val BISECT_MIN_ETA_SEC = 0.35
+
+        const val STALL_HEDGE_NS = 1_500_000_000L
+        const val SLOW_HEDGE_MIN_AGE_NS = 1_000_000_000L
+        const val SLOW_PEER_RATE_RATIO = 0.25
+        const val SLOW_PEER_MIN_ETA_SEC = 0.25
+        const val LONG_TAIL_ETA_SEC = 1.5
+
+        const val SAMPLE_INTERVAL_MS = 250L
+        const val WARMUP_POLL_INTERVAL_MS = 125L
+        const val WARMUP_SETTLE_NS = 120_000_000L
+        const val MIN_SAMPLE_ELAPSED_NS = 180_000_000L
+        const val SCALE_MIN_REMAINING_BYTES = 2L shl 20
+        const val MIN_SCALE_ETA_SEC = 0.90
+        const val PROBE_EFFICIENCY_MIN = 0.25
+        const val PROBE_GAIN_MIN = 0.06
+        const val FAST_RAMP_EFFICIENCY = 0.60
+        const val PROBE_REVERT_RATIO = 0.90
+        const val RATE_LIMIT_COOLDOWN_NS = 500_000_000L
+
+        const val MAX_RETRIES = 30
+        const val HEDGE_MAX_RETRIES = 3
+        const val INITIAL_BACKOFF_MS = 250L
+        const val MAX_BACKOFF_MS = 20_000L
+        const val MAX_COVER_BYTES = 10L shl 20
+
         val defaultClient = OkHttpClient.Builder()
             .protocols(listOf(Protocol.HTTP_1_1))
-            .connectionPool(ConnectionPool(16, 2, TimeUnit.MINUTES))
+            .connectionPool(ConnectionPool(32, 2, TimeUnit.MINUTES))
             .dispatcher(Dispatcher().apply {
-                maxRequests = 32
-                maxRequestsPerHost = 16
+                maxRequests = 64
+                maxRequestsPerHost = 32
             })
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
+
+        fun buildInitialQueue(streams: List<StreamContext>): ArrayDeque<RangeGroup> {
+            val queue = ArrayDeque<RangeGroup>()
+            if (streams.size == 1) {
+                queue.addAll(streams[0].initialGroups)
+                return queue
+            }
+            val videoGroups = streams[0].initialGroups
+            val audioGroups = streams[1].initialGroups
+            val vHead = minOf(INITIAL_WORKERS_VIDEO_ONLY, videoGroups.size)
+            val aHead = minOf(INITIAL_WORKERS_WITH_AUDIO - INITIAL_WORKERS_VIDEO_ONLY, audioGroups.size)
+            var vi = 0
+            var ai = 0
+            while (vi < vHead || ai < aHead) {
+                if (vi < vHead) queue.addLast(videoGroups[vi++])
+                if (ai < aHead) queue.addLast(audioGroups[ai++])
+            }
+            while (vi < videoGroups.size || ai < audioGroups.size) {
+                if (vi < videoGroups.size) queue.addLast(videoGroups[vi++])
+                if (ai < audioGroups.size) queue.addLast(audioGroups[ai++])
+            }
+            return queue
+        }
+
+        fun mergeIntervals(intervals: List<LongRange>): List<LongRange> {
+            if (intervals.isEmpty()) return emptyList()
+            val sorted = intervals.sortedBy { it.first }
+            val merged = ArrayList<LongRange>(sorted.size)
+            var curStart = sorted[0].first
+            var curEnd = sorted[0].last
+            for (i in 1 until sorted.size) {
+                val next = sorted[i]
+                if (next.first - 1L <= curEnd) {
+                    if (next.last > curEnd) curEnd = next.last
+                } else {
+                    merged.add(curStart..curEnd)
+                    curStart = next.first
+                    curEnd = next.last
+                }
+            }
+            merged.add(curStart..curEnd)
+            return merged
+        }
+
+        fun subtractIntervals(chunk: LongRange, merged: List<LongRange>): List<LongRange> {
+            if (merged.isEmpty()) return listOf(chunk)
+            val gaps = ArrayList<LongRange>()
+            var cursor = chunk.first
+            for (done in merged) {
+                if (done.last < cursor) continue
+                if (done.first > chunk.last) break
+                if (done.first > cursor) gaps.add(cursor until done.first)
+                if (done.last >= chunk.last) return gaps
+                cursor = done.last + 1L
+            }
+            if (cursor <= chunk.last) gaps.add(cursor..chunk.last)
+            return gaps
+        }
     }
 }

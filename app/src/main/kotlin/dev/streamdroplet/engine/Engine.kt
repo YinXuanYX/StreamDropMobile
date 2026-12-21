@@ -336,16 +336,44 @@ internal class Engine private constructor(private val context: Context) {
 
             writeLog(Argv.formatArgvLogLine(argv + spec.url, roots))
             val request = spec.request
-            val cached = extractionCache.get(key, version) ?: if (request != null && extractYoutubeVideoId(spec.url) != null) {
+            var cached = extractionCache.get(key, version) ?: if (request != null && extractYoutubeVideoId(spec.url) != null) {
                 fastYoutube.extract(spec.url)?.copy(sourceKey = key)?.also { extractionCache.put(it) }
             } else null
-            if (cached != null && request != null) {
-                val plan = resolveFastPlan(request, cached)
+            val initialCached = cached
+            if (initialCached != null && request != null) {
+                suspend fun resolvePlanOrProbe(entry: CachedExtraction): FastPlan? {
+                    resolveFastPlan(request, entry)?.let { return it }
+                    val probed = fastDownloader.resolveUnknownLengths(request, entry)
+                    if (probed === entry) return null
+                    cached = probed
+                    synchronized(extractionCache) {
+                        if (extractionCache.get(key) === entry) extractionCache.put(probed)
+                    }
+                    return resolveFastPlan(request, probed)
+                }
+
+                val plan = resolvePlanOrProbe(initialCached)
                 if (plan != null) {
                     val stdout = StringBuilder()
+                    val onForbiddenRefresh: (suspend () -> FastPlan?)? =
+                        if (initialCached.engineVersion == null && extractYoutubeVideoId(spec.url) != null) {
+                            {
+                                val refreshed = fastYoutube.extract(spec.url, refreshVisitor = true)
+                                    ?.copy(sourceKey = key)
+                                if (refreshed != null) {
+                                    cached = refreshed
+                                    synchronized(extractionCache) {
+                                        if (cachedSessionRevision == sessionRevision) extractionCache.put(refreshed)
+                                    }
+                                    resolvePlanOrProbe(refreshed)
+                                } else {
+                                    null
+                                }
+                            }
+                        } else null
                     try {
                         runCancellableUnderReadLock(lock, activeFastJobs, spec.processId) {
-                            fastDownloader.download(plan, spec) { line ->
+                            fastDownloader.download(plan, spec, onForbiddenRefresh = onForbiddenRefresh) { line ->
                                 stdout.appendLine(line)
                                 writeLog(Argv.redact(line, roots))
                                 onLine(line)
