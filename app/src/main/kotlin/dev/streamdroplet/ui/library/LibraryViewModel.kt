@@ -182,6 +182,11 @@ internal class LibraryViewModel(
         }
     }
 
+    fun onConsentLaunchFailed() {
+        val awaiting = deletion as? Deletion.AwaitingConsent ?: return
+        deletion = Deletion.Failed(awaiting.failedCount + awaiting.consentRows.size)
+    }
+
     private fun runDelete(
         rows: List<LibraryRow>,
         deferredRows: List<LibraryRow>,

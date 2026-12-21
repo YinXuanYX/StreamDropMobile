@@ -86,12 +86,112 @@ internal interface LibraryMediaStore {
     suspend fun deleteAll(uris: List<String>, approved: Boolean): BatchDeleteResult
 }
 
+internal interface MediaDeleteBackend {
+    val supportsBatchDeleteRequest: Boolean
+    fun delete(uri: String): Int
+    fun isMissing(uri: String): Boolean
+    fun isRecoverable(error: SecurityException): Boolean
+    fun recoverablePrompt(error: SecurityException): DeletePrompt
+    fun createBatchDeletePrompt(uris: List<String>): DeletePrompt
+    fun logFailure(error: Throwable)
+}
+
+internal fun deleteMediaUris(
+    backend: MediaDeleteBackend,
+    uris: List<String>,
+    approved: Boolean
+): BatchDeleteResult {
+    val uniqueUris = uris.distinct()
+    if (uniqueUris.isEmpty()) return BatchDeleteResult(emptySet(), emptySet())
+    // createDeleteRequest performs the deletion. Android 10 only grants permission to retry.
+    if (approved && backend.supportsBatchDeleteRequest) {
+        return BatchDeleteResult(deletedUris = uniqueUris.toSet(), failedUris = emptySet())
+    }
+    val deleted = mutableSetOf<String>()
+    val failed = mutableSetOf<String>()
+    val blocked = mutableListOf<Pair<String, SecurityException>>()
+    for (uri in uniqueUris) {
+        try {
+            if (backend.delete(uri) > 0 || backend.isMissing(uri)) deleted += uri else failed += uri
+        } catch (error: SecurityException) {
+            // MediaProvider.delete() throws a plain SecurityException on Android 10+ when a row
+            // was already removed outside this app (e.g. from another gallery), because ownership
+            // cannot be verified for a nonexistent row. Only ask for OS consent when the error is
+            // recoverable or the item is still visible to this app.
+            if (!backend.isRecoverable(error) && backend.isMissing(uri)) {
+                deleted += uri
+            } else if (approved) {
+                backend.logFailure(error)
+                failed += uri
+            } else {
+                blocked += uri to error
+            }
+        } catch (error: RuntimeException) {
+            if (backend.isMissing(uri)) {
+                deleted += uri
+            } else {
+                backend.logFailure(error)
+                failed += uri
+            }
+        }
+    }
+    if (blocked.isEmpty()) return BatchDeleteResult(deleted, failed)
+    if (backend.supportsBatchDeleteRequest) {
+        val consentUris = blocked.map { it.first }
+        return try {
+            val prompt = backend.createBatchDeletePrompt(consentUris)
+            BatchDeleteResult(deleted, failed, consentUris = consentUris, prompt = prompt)
+        } catch (error: RuntimeException) {
+            backend.logFailure(error)
+            failed += consentUris
+            BatchDeleteResult(deleted, failed)
+        }
+    }
+    val (recoverable, nonRecoverable) = blocked.partition { backend.isRecoverable(it.second) }
+    for ((uri, error) in nonRecoverable) {
+        backend.logFailure(error)
+        failed += uri
+    }
+    for ((uri, error) in recoverable) {
+        try {
+            val prompt = backend.recoverablePrompt(error)
+            return BatchDeleteResult(deleted, failed, consentUris = listOf(uri), prompt = prompt)
+        } catch (failure: RuntimeException) {
+            backend.logFailure(failure)
+            failed += uri
+        }
+    }
+    return BatchDeleteResult(deleted, failed)
+}
+
 /**
  * Moves a finished download from its work directory into MediaStore, and deletes saved files.
  * A publish that dies at any step can run again.
  */
 internal class Publisher(context: Context, private val repository: JobRepository) : LibraryMediaStore {
     private val resolver = context.contentResolver
+    private val deleteBackend = object : MediaDeleteBackend {
+        override val supportsBatchDeleteRequest: Boolean
+            get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+
+        override fun delete(uri: String): Int = resolver.delete(Uri.parse(uri), null, null)
+
+        override fun isMissing(uri: String): Boolean = isMissingSync(Uri.parse(uri))
+
+        override fun isRecoverable(error: SecurityException): Boolean = error is RecoverableSecurityException
+
+        override fun recoverablePrompt(error: SecurityException): DeletePrompt =
+            SystemDeletePrompt((error as RecoverableSecurityException).userAction.actionIntent.intentSender)
+
+        override fun createBatchDeletePrompt(uris: List<String>): DeletePrompt {
+            check(Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+            return SystemDeletePrompt(MediaStore.createDeleteRequest(resolver, uris.map(Uri::parse)).intentSender)
+        }
+
+        override fun logFailure(error: Throwable) {
+            Log.i("StreamDroplet", "saved file not deleted: ${error.javaClass.name}")
+        }
+    }
 
     fun requireOutput(workDir: File): File = checkNotNull(findOutput(workDir)) {
         "yt-dlp reported an output that is not a non-empty file in the work directory"
@@ -135,69 +235,20 @@ internal class Publisher(context: Context, private val repository: JobRepository
 
     /** True when the file was deleted or moved to the trash, or when this app lost access to it. */
     override suspend fun isMissing(uri: String): Boolean = withContext(Dispatchers.IO) {
-        try {
-            isGone(Uri.parse(uri))
-        } catch (_: SecurityException) {
-            true
-        } catch (error: RuntimeException) {
-            Log.i("StreamDroplet", "saved file not checked: ${error.javaClass.name}")
-            false
-        }
+        isMissingSync(Uri.parse(uri))
     }
 
     override suspend fun deleteAll(uris: List<String>, approved: Boolean): BatchDeleteResult = withContext(Dispatchers.IO) {
-        val uniqueUris = uris.distinct()
-        if (uniqueUris.isEmpty()) return@withContext BatchDeleteResult(emptySet(), emptySet())
-        // createDeleteRequest performs the deletion. Android 10 only grants permission to retry.
-        if (approved && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            return@withContext BatchDeleteResult(deletedUris = uniqueUris.toSet(), failedUris = emptySet())
-        }
-        val deleted = mutableSetOf<String>()
-        val failed = mutableSetOf<String>()
-        val blocked = mutableListOf<Pair<String, SecurityException>>()
-        for (uri in uniqueUris) {
-            val item = Uri.parse(uri)
-            try {
-                if (resolver.delete(item, null, null) > 0 || isGone(item)) deleted += uri else failed += uri
-            } catch (error: SecurityException) {
-                if (approved) {
-                    Log.i("StreamDroplet", "saved file not deleted: ${error.javaClass.name}")
-                    failed += uri
-                } else {
-                    blocked += uri to error
-                }
-            } catch (error: RuntimeException) {
-                Log.i("StreamDroplet", "saved file not deleted: ${error.javaClass.name}")
-                failed += uri
-            }
-        }
-        if (blocked.isEmpty()) return@withContext BatchDeleteResult(deleted, failed)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val consentUris = blocked.map { it.first }
-            return@withContext try {
-                val prompt = SystemDeletePrompt(MediaStore.createDeleteRequest(resolver, consentUris.map(Uri::parse)).intentSender)
-                BatchDeleteResult(deleted, failed, consentUris = consentUris, prompt = prompt)
-            } catch (error: RuntimeException) {
-                Log.i("StreamDroplet", "saved file not deleted: ${error.javaClass.name}")
-                failed += consentUris
-                BatchDeleteResult(deleted, failed)
-            }
-        }
-        val (recoverable, nonRecoverable) = blocked.partition { it.second is RecoverableSecurityException }
-        for ((uri, error) in nonRecoverable) {
-            Log.i("StreamDroplet", "saved file not deleted: ${error.javaClass.name}")
-            failed += uri
-        }
-        for ((uri, error) in recoverable) {
-            try {
-                val prompt = SystemDeletePrompt((error as RecoverableSecurityException).userAction.actionIntent.intentSender)
-                return@withContext BatchDeleteResult(deleted, failed, consentUris = listOf(uri), prompt = prompt)
-            } catch (failure: RuntimeException) {
-                Log.i("StreamDroplet", "saved file not deleted: ${failure.javaClass.name}")
-                failed += uri
-            }
-        }
-        BatchDeleteResult(deleted, failed)
+        deleteMediaUris(deleteBackend, uris, approved)
+    }
+
+    private fun isMissingSync(uri: Uri): Boolean = try {
+        isGone(uri)
+    } catch (_: SecurityException) {
+        true
+    } catch (error: RuntimeException) {
+        Log.i("StreamDroplet", "saved file not checked: ${error.javaClass.name}")
+        false
     }
 
     private fun isGone(uri: Uri): Boolean {

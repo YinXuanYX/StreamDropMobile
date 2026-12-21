@@ -407,6 +407,36 @@ class LibraryViewModelTest {
         assertNull(model.deletion)
     }
 
+    @Test
+    fun consentLaunchFailureTransitionsOutOfAwaitingConsentToFailed() {
+        val prompt = FakeDeletePrompt()
+        val dao = FakeSavedFileDao(listOf(entity(1, "Broken"), entity(2, "Blocked")))
+        val media = FakeLibraryMediaStore { _, _ ->
+            BatchDeleteResult(
+                deletedUris = emptySet(),
+                failedUris = setOf("content://media/1"),
+                consentUris = listOf("content://media/2"),
+                prompt = prompt
+            )
+        }
+        val model = createModel(dao, media)
+
+        model.toggleSelectAll()
+        model.askToDeleteSelected()
+        model.confirmDelete()
+        dispatcher.scheduler.advanceUntilIdle()
+
+        assertTrue(model.deletion is Deletion.NeedsConsent)
+        model.onConsentShown()
+        assertTrue(model.deletion is Deletion.AwaitingConsent)
+
+        model.onConsentLaunchFailed()
+        assertEquals(Deletion.Failed(2), model.deletion)
+
+        model.onDeletionDismiss()
+        assertNull(model.deletion)
+    }
+
     private fun createModel(dao: FakeSavedFileDao, media: FakeLibraryMediaStore): LibraryViewModel {
         val model = LibraryViewModel(dao, media, computeDispatcher = dispatcher)
         dispatcher.scheduler.advanceUntilIdle()

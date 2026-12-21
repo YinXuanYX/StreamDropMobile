@@ -218,8 +218,15 @@ private fun DeleteFlow(model: LibraryViewModel, onMessage: (String) -> Unit) {
             is Deletion.NeedsConsent -> {
                 model.onConsentShown()
                 val sender = (deletion.prompt as? SystemDeletePrompt)?.sender
-                if (sender != null) consent.launch(IntentSenderRequest.Builder(sender).build())
-                else model.onConsentResult(approved = false)
+                if (sender != null) {
+                    try {
+                        consent.launch(IntentSenderRequest.Builder(sender).build())
+                    } catch (_: RuntimeException) {
+                        model.onConsentLaunchFailed()
+                    }
+                } else {
+                    model.onConsentResult(approved = false)
+                }
             }
             is Deletion.Failed -> {
                 model.onDeletionDismiss()
