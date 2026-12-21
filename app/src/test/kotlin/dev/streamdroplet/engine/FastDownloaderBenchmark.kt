@@ -26,10 +26,23 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
+import java.util.concurrent.TimeUnit
 
 class FastDownloaderBenchmark {
     @get:Rule val temp = TemporaryFolder()
@@ -122,17 +135,18 @@ class FastDownloaderBenchmark {
         )
 
         runScenario(
-            name = "6_rate_limited_429_24MiB_cap6",
+            name = "6_rate_limited_429_48MiB_cap6",
             runs = runs,
-            videoBytes = 24 shl 20,
+            videoBytes = 48 shl 20,
             audioBytes = 0,
-            perConnBytesPerSec = 4_000_000L,
+            perConnBytesPerSec = 3_000_000L,
             globalBytesPerSec = 40_000_000L,
             rttMs = 20L,
             stragglerRequestIndex = -1,
             stragglerBytesPerSec = 0L,
             maxConcurrentBefore429 = 6,
-            downloader = downloader
+            downloader = downloader,
+            require429s = true
         )
     }
 
@@ -141,42 +155,76 @@ class FastDownloaderBenchmark {
         assumeTrue(System.getenv("STREAMDROPLET_BENCHMARK_LIVE") == "1")
         val runs = System.getenv("STREAMDROPLET_BENCHMARK_RUNS")?.toIntOrNull() ?: 3
         val videoUrl = "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
-        val downloader = FastDownloader("unused", "")
+        val ffmpegExe = findExecutableOnPath("ffmpeg")
+        val ffprobeExe = findExecutableOnPath("ffprobe")
+        val downloader = FastDownloader(ffmpegExe ?: "unused", "")
         val extractor = FastYouTubeExtractor(temp.newFolder("yt-cache"))
-        val speeds = mutableListOf<Double>()
+        val transferSpeeds = mutableListOf<Double>()
+        val endToEndTimes = mutableListOf<Double>()
         var failures = 0
         repeat(runs) { run ->
             val workDir = temp.newFolder("live-$run")
-            val cached = runBlocking { extractor.extract(videoUrl) }
-            if (cached == null) {
-                failures++
-                println("live run=$run extract=null")
-                return@repeat
-            }
-            val request = DownloadRequest(
-                source = Links.parse(videoUrl).links.single(),
-                output = OutputChoice.Video(VideoContainer.MP4, VideoQuality.P1080),
-                streams = StreamPick("299", "140", false),
-                embedCover = false
-            )
-            val plan = resolveFastPlan(request, cached) as? FastPlan.Video
-            if (plan == null) {
-                failures++
-                println("live run=$run plan=null")
-                return@repeat
-            }
-            val totalBytes = requireNotNull(plan.video.contentLength) + (plan.audio?.contentLength ?: 0L)
-            val startNs = System.nanoTime()
+            val totalStartNs = System.nanoTime()
             try {
-                val (videoFile, audioFile) = runBlocking {
-                    withTimeout(180_000) { downloader.transfer(plan, workDir) {} }
+                val cached = runBlocking { extractor.extract(videoUrl) }
+                    ?: error("extract returned null")
+                val request = DownloadRequest(
+                    source = Links.parse(videoUrl).links.single(),
+                    output = OutputChoice.Video(VideoContainer.MP4, VideoQuality.P1080),
+                    streams = StreamPick("299", "140", false),
+                    embedCover = false
+                )
+                val plan = resolveFastPlan(request, cached) as? FastPlan.Video
+                    ?: error("plan was null")
+                val totalBytes = requireNotNull(plan.video.contentLength) + (plan.audio?.contentLength ?: 0L)
+                val transferStartNs = System.nanoTime()
+                val transferSec: Double
+                if (ffmpegExe != null && ffprobeExe != null) {
+                    val spec = DownloadSpec(
+                        url = videoUrl,
+                        argv = emptyList(),
+                        processId = "bench-video-$run",
+                        workDir = workDir,
+                        logFile = File(workDir, "job.log"),
+                        request = request
+                    )
+                    var muxStartNs = 0L
+                    runBlocking {
+                        withTimeout(180_000) {
+                            downloader.download(
+                                plan = plan,
+                                spec = spec,
+                                onForbiddenRefresh = {
+                                    extractor.extract(videoUrl, refreshVisitor = true)
+                                        ?.let { resolveFastPlan(request, it) }
+                                }
+                            ) { line ->
+                                if (line == "[sdpp] Merger started" && muxStartNs == 0L) {
+                                    muxStartNs = System.nanoTime()
+                                }
+                            }
+                        }
+                    }
+                    transferSec = ((if (muxStartNs > 0L) muxStartNs else System.nanoTime()) - transferStartNs) / 1e9
+                    val outputFile = File(File(workDir, "outputs.txt").readLines().last { it.isNotBlank() })
+                    assertTrue("Expected muxed file at ${outputFile.path}", outputFile.isFile && outputFile.length() > 100_000_000L)
+                    val probeJson = runTool(ffprobeExe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", outputFile.path)
+                    assertTrue("Expected h264 video stream in ffprobe output", probeJson.contains("\"codec_name\": \"h264\""))
+                    assertTrue("Expected aac audio stream in ffprobe output", probeJson.contains("\"codec_name\": \"aac\""))
+                } else {
+                    val (videoFile, audioFile) = runBlocking {
+                        withTimeout(180_000) { downloader.transfer(plan, workDir) {} }
+                    }
+                    transferSec = (System.nanoTime() - transferStartNs) / 1e9
+                    assertEquals(plan.video.contentLength, videoFile.length())
+                    assertEquals(plan.audio?.contentLength, audioFile?.length())
+                    assertTrue("Expected completed sidecar for video", File(workDir, "stream-${plan.video.formatId}.chunks").readLines().size > 1)
                 }
-                val elapsedSec = (System.nanoTime() - startNs) / 1e9
-                assertEquals(plan.video.contentLength, videoFile.length())
-                assertEquals(plan.audio?.contentLength, audioFile?.length())
-                val mbps = totalBytes / elapsedSec / 1e6
-                speeds += mbps
-                println("live run=$run OK bytes=$totalBytes elapsed=${"%.2f".format(elapsedSec)}s speed=${"%.2f".format(mbps)} MB/s")
+                val endToEndSec = (System.nanoTime() - totalStartNs) / 1e9
+                val mbps = totalBytes / transferSec / 1e6
+                transferSpeeds += mbps
+                endToEndTimes += endToEndSec
+                println("live run=$run OK bytes=$totalBytes transfer=${"%.2f".format(transferSec)}s (${"%.2f".format(mbps)} MB/s) e2e=${"%.2f".format(endToEndSec)}s")
             } catch (e: Exception) {
                 failures++
                 println("live run=$run FAILED ${e.javaClass.simpleName}: ${e.message}")
@@ -184,13 +232,11 @@ class FastDownloaderBenchmark {
                 workDir.deleteRecursively()
             }
         }
-        if (speeds.isNotEmpty()) {
-            val sorted = speeds.sorted()
-            val median = sorted[sorted.size / 2]
-            println("LIVE SUMMARY: ok=${speeds.size}/$runs failures=$failures median=${"%.2f".format(median)} MB/s range=${"%.2f".format(sorted.first())}..${"%.2f".format(sorted.last())} MB/s")
-        } else {
-            println("LIVE SUMMARY: ok=0/$runs failures=$failures")
-        }
+        assertTrue("Expected at least one successful live video run (ok=${transferSpeeds.size}/$runs, failures=$failures)", transferSpeeds.isNotEmpty())
+        assertEquals("Expected all live video runs to succeed", 0, failures)
+        val sortedSpeeds = transferSpeeds.sorted()
+        val sortedE2e = endToEndTimes.sorted()
+        println("LIVE SUMMARY: ok=${transferSpeeds.size}/$runs failures=$failures transferMedian=${"%.2f".format(sortedSpeeds[sortedSpeeds.size / 2])} MB/s range=${"%.2f".format(sortedSpeeds.first())}..${"%.2f".format(sortedSpeeds.last())} MB/s e2eMedian=${"%.2f".format(sortedE2e[sortedE2e.size / 2])}s")
     }
 
     @Test
@@ -198,8 +244,11 @@ class FastDownloaderBenchmark {
         assumeTrue(System.getenv("STREAMDROPLET_BENCHMARK_LIVE_AUDIO") == "1")
         val runs = System.getenv("STREAMDROPLET_BENCHMARK_RUNS")?.toIntOrNull() ?: 5
         val videoUrl = "https://www.youtube.com/watch?v=aqz-KE-bpKQ"
-        val downloader = FastDownloader("ffmpeg", "")
+        val ffmpegExe = findExecutableOnPath("ffmpeg") ?: "ffmpeg"
+        val ffprobeExe = findExecutableOnPath("ffprobe")
+        val downloader = FastDownloader(ffmpegExe, "")
         val extractor = FastYouTubeExtractor(temp.newFolder("yt-audio-cache"))
+        val transferTimes = mutableListOf<Double>()
         val times = mutableListOf<Double>()
         var failures = 0
         repeat(runs) { run ->
@@ -222,6 +271,8 @@ class FastDownloaderBenchmark {
                     logFile = File(workDir, "job.log"),
                     request = request
                 )
+                val transferStartNs = System.nanoTime()
+                var extractStartNs = 0L
                 runBlocking {
                     withTimeout(60_000) {
                         downloader.download(
@@ -231,15 +282,25 @@ class FastDownloaderBenchmark {
                                 extractor.extract(videoUrl, refreshVisitor = true)
                                     ?.let { resolveFastPlan(request, it) }
                             }
-                        ) {}
+                        ) { line ->
+                            if (line == "[sdpp] ExtractAudio started" && extractStartNs == 0L) {
+                                extractStartNs = System.nanoTime()
+                            }
+                        }
                     }
                 }
+                val transferSec = ((if (extractStartNs > 0L) extractStartNs else System.nanoTime()) - transferStartNs) / 1e9
                 val outputPath = File(workDir, "outputs.txt").readLines().last { it.isNotBlank() }
                 val outFile = File(outputPath)
                 assertEquals(true, outFile.isFile && outFile.length() > 10_000_000L)
+                if (ffprobeExe != null) {
+                    val probeJson = runTool(ffprobeExe, "-v", "error", "-print_format", "json", "-show_format", "-show_streams", outFile.path)
+                    assertTrue("Expected aac audio stream in ffprobe output", probeJson.contains("\"codec_name\": \"aac\""))
+                }
                 val elapsedSec = (System.nanoTime() - startNs) / 1e9
+                transferTimes += transferSec
                 times += elapsedSec
-                println("live-audio run=$run OK bytes=${outFile.length()} elapsed=${"%.2f".format(elapsedSec)}s")
+                println("live-audio run=$run OK bytes=${outFile.length()} transfer=${"%.2f".format(transferSec)}s e2e=${"%.2f".format(elapsedSec)}s")
                 System.out.flush()
             } catch (e: Exception) {
                 failures++
@@ -248,13 +309,11 @@ class FastDownloaderBenchmark {
                 workDir.deleteRecursively()
             }
         }
-        if (times.isNotEmpty()) {
-            val sorted = times.sorted()
-            val median = sorted[sorted.size / 2]
-            println("LIVE AUDIO SUMMARY: ok=${times.size}/$runs failures=$failures median=${"%.2f".format(median)}s range=${"%.2f".format(sorted.first())}..${"%.2f".format(sorted.last())}s")
-        } else {
-            println("LIVE AUDIO SUMMARY: ok=0/$runs failures=$failures")
-        }
+        assertTrue("Expected at least one successful live audio run (ok=${times.size}/$runs, failures=$failures)", times.isNotEmpty())
+        assertEquals("Expected all live audio runs to succeed", 0, failures)
+        val sorted = times.sorted()
+        val sortedTransfer = transferTimes.sorted()
+        println("LIVE AUDIO SUMMARY: ok=${times.size}/$runs failures=$failures transferMedian=${"%.2f".format(sortedTransfer[sortedTransfer.size / 2])}s e2eMedian=${"%.2f".format(sorted[sorted.size / 2])}s range=${"%.2f".format(sorted.first())}..${"%.2f".format(sorted.last())}s")
     }
 
     private fun runScenario(
@@ -268,7 +327,8 @@ class FastDownloaderBenchmark {
         stragglerRequestIndex: Int,
         stragglerBytesPerSec: Long,
         maxConcurrentBefore429: Int,
-        downloader: FastDownloader
+        downloader: FastDownloader,
+        require429s: Boolean = false
     ) {
         val videoData = Random(42).nextBytes(videoBytes)
         val videoHash = sha256(videoData)
@@ -284,34 +344,62 @@ class FastDownloaderBenchmark {
         val reqCounts = mutableListOf<Int>()
         val peakConns = mutableListOf<Int>()
         val http429s = mutableListOf<Int>()
+        val baselineSpeeds = mutableListOf<Double>()
 
-        KeepAliveBenchServer(
-            data = dataMap,
-            perConnBytesPerSec = perConnBytesPerSec,
-            globalBytesPerSec = globalBytesPerSec,
-            rttMs = rttMs,
-            stragglerRequestIndex = stragglerRequestIndex,
-            stragglerBytesPerSec = stragglerBytesPerSec,
-            maxConcurrentBefore429 = maxConcurrentBefore429
-        ).use { server ->
-            val videoStream = DirectStream("137", "${server.url}/137", "mp4", "avc1.64002a", null, videoBytes.toLong(), emptyMap(), true)
-            val audioStream = audioData?.let {
-                DirectStream("140", "${server.url}/140", "m4a", null, "mp4a.40.2", audioBytes.toLong(), emptyMap(), true)
+        val videoStreamBase = DirectStream("137", "", "mp4", "avc1.64002a", null, videoBytes.toLong(), emptyMap(), true)
+        val audioStreamBase = audioData?.let {
+            DirectStream("140", "", "m4a", null, "mp4a.40.2", audioBytes.toLong(), emptyMap(), true)
+        }
+        val totalBytes = videoBytes.toLong() + audioBytes.toLong()
+
+        repeat(runs) { i ->
+            KeepAliveBenchServer(
+                data = dataMap,
+                perConnBytesPerSec = perConnBytesPerSec,
+                globalBytesPerSec = globalBytesPerSec,
+                rttMs = rttMs,
+                stragglerRequestIndex = stragglerRequestIndex,
+                stragglerBytesPerSec = stragglerBytesPerSec,
+                maxConcurrentBefore429 = maxConcurrentBefore429
+            ).use { server ->
+                val baseDir = temp.newFolder("$name-base-$i")
+                val baseStartNs = System.nanoTime()
+                runBlocking {
+                    withTimeout(60_000) {
+                        legacyMainTransfer(server.url, videoBytes.toLong(), audioBytes.toLong(), baseDir)
+                    }
+                }
+                val baseElapsedSec = (System.nanoTime() - baseStartNs) / 1e9
+                assertArrayEquals(videoHash, sha256(File(baseDir, "stream-137.part")))
+                if (audioHash != null) assertArrayEquals(audioHash, sha256(File(baseDir, "stream-140.part")))
+                baseDir.deleteRecursively()
+                baselineSpeeds += (totalBytes / baseElapsedSec / 1e6)
             }
-            val plan = FastPlan.Video(output, videoStream, audioStream, false, info)
-            val totalBytes = videoBytes.toLong() + audioBytes.toLong()
 
-            run {
-                server.resetCounters()
-                val dir = temp.newFolder("$name-warmup")
-                val (vf, af) = runBlocking { withTimeout(60_000) { downloader.transfer(plan, dir) {} } }
-                assertArrayEquals(videoHash, sha256(vf))
-                if (audioHash != null) assertArrayEquals(audioHash, sha256(requireNotNull(af)))
-                dir.deleteRecursively()
-            }
-
-            repeat(runs) { i ->
-                server.resetCounters()
+            KeepAliveBenchServer(
+                data = dataMap,
+                perConnBytesPerSec = perConnBytesPerSec,
+                globalBytesPerSec = globalBytesPerSec,
+                rttMs = rttMs,
+                stragglerRequestIndex = stragglerRequestIndex,
+                stragglerBytesPerSec = stragglerBytesPerSec,
+                maxConcurrentBefore429 = maxConcurrentBefore429
+            ).use { server ->
+                val plan = FastPlan.Video(
+                    output,
+                    videoStreamBase.copy(url = "${server.url}/137"),
+                    audioStreamBase?.copy(url = "${server.url}/140"),
+                    false,
+                    info
+                )
+                if (i == 0) {
+                    val warmupDir = temp.newFolder("$name-warmup")
+                    val (vf, af) = runBlocking { withTimeout(60_000) { downloader.transfer(plan, warmupDir) {} } }
+                    assertArrayEquals(videoHash, sha256(vf))
+                    if (audioHash != null) assertArrayEquals(audioHash, sha256(requireNotNull(af)))
+                    warmupDir.deleteRecursively()
+                    server.resetCounters()
+                }
                 val dir = temp.newFolder("$name-$i")
                 val startNs = System.nanoTime()
                 val (vf, af) = runBlocking { withTimeout(60_000) { downloader.transfer(plan, dir) {} } }
@@ -327,12 +415,18 @@ class FastDownloaderBenchmark {
             }
         }
 
+        if (require429s) {
+            assertTrue("Expected scenario $name to trigger HTTP 429 backoff, got 0", http429s.sum() > 0)
+        }
+
+        val sortedBase = baselineSpeeds.sorted()
+        val medBase = sortedBase[sortedBase.size / 2]
         val sortedSpeeds = speeds.sorted()
         val sortedTimes = times.sorted()
         val medSpeed = sortedSpeeds[sortedSpeeds.size / 2]
         val medTime = sortedTimes[sortedTimes.size / 2]
-        val line = "%-52s med=%6.2f MB/s (%5.2fs) range=%6.2f..%6.2f MB/s reqs=%d peakConn=%d 429s=%d".format(
-            name, medSpeed, medTime, sortedSpeeds.first(), sortedSpeeds.last(),
+        val line = "%-52s base=%6.2f MB/s cand=%6.2f MB/s (%.2fx, %5.2fs) range=%6.2f..%6.2f MB/s reqs=%d peakConn=%d 429s=%d".format(
+            name, medBase, medSpeed, medSpeed / medBase, medTime, sortedSpeeds.first(), sortedSpeeds.last(),
             reqCounts.sorted()[reqCounts.size / 2],
             peakConns.sorted()[peakConns.size / 2],
             http429s.sum()
@@ -341,9 +435,91 @@ class FastDownloaderBenchmark {
         System.out.flush()
         System.getenv("STREAMDROPLET_BENCHMARK_OUT")?.let { outPath ->
             File(outPath).apply { parentFile?.mkdirs() }.appendText(
-                "$name\t${"%.4f".format(medSpeed)}\t${"%.4f".format(medTime)}\t${"%.4f".format(sortedSpeeds.first())}\t${"%.4f".format(sortedSpeeds.last())}\t${reqCounts.sorted()[reqCounts.size / 2]}\t${peakConns.sorted()[peakConns.size / 2]}\t${http429s.sum()}\n"
+                "$name\t${"%.4f".format(medBase)}\t${"%.4f".format(medSpeed)}\t${"%.4f".format(medTime)}\t${"%.4f".format(sortedSpeeds.first())}\t${"%.4f".format(sortedSpeeds.last())}\t${reqCounts.sorted()[reqCounts.size / 2]}\t${peakConns.sorted()[peakConns.size / 2]}\t${http429s.sum()}\n"
             )
         }
+    }
+
+    private suspend fun legacyMainTransfer(baseUrl: String, videoBytes: Long, audioBytes: Long, workDir: File) = coroutineScope {
+        val client = OkHttpClient.Builder()
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectionPool(ConnectionPool(16, 2, TimeUnit.MINUTES))
+            .dispatcher(Dispatcher().apply {
+                maxRequests = 16
+                maxRequestsPerHost = 16
+            })
+            .build()
+        val jobs = buildList {
+            add(async(Dispatchers.IO) { legacyFetchStream(client, "$baseUrl/137", videoBytes, File(workDir, "stream-137.part"), workers = 6) })
+            if (audioBytes > 0L) {
+                add(async(Dispatchers.IO) { legacyFetchStream(client, "$baseUrl/140", audioBytes, File(workDir, "stream-140.part"), workers = 2) })
+            }
+        }
+        try {
+            jobs.awaitAll()
+        } finally {
+            client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdown()
+        }
+    }
+
+    private suspend fun legacyFetchStream(client: OkHttpClient, url: String, total: Long, part: File, workers: Int) = coroutineScope {
+        val chunks = planChunks(total, 4L shl 20)
+        val next = AtomicInteger(0)
+        RandomAccessFile(part, "rw").use { raf ->
+            raf.setLength(total)
+            val channel = raf.channel
+            (0 until minOf(workers, chunks.size)).map {
+                async(Dispatchers.IO) {
+                    val buf = ByteArray(8192)
+                    val bb = ByteBuffer.wrap(buf)
+                    while (true) {
+                        val idx = next.getAndIncrement()
+                        if (idx >= chunks.size) break
+                        val range = chunks[idx]
+                        val req = Request.Builder().url(url)
+                            .header("Range", "bytes=${range.first}-${range.last}")
+                            .header("Accept-Encoding", "identity")
+                            .build()
+                        client.newCall(req).execute().use { res ->
+                            check(res.code == 206) { "baseline HTTP ${res.code}" }
+                            val src = requireNotNull(res.body).source()
+                            var offset = range.first
+                            while (offset <= range.last) {
+                                val read = src.read(buf, 0, minOf(buf.size.toLong(), range.last - offset + 1L).toInt())
+                                if (read < 0) break
+                                bb.limit(read)
+                                bb.position(0)
+                                while (bb.hasRemaining()) channel.write(bb, offset + bb.position())
+                                offset += read
+                            }
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+    }
+
+    private fun findExecutableOnPath(name: String): String? {
+        val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
+        val candidates = if (isWindows) listOf("$name.exe", name) else listOf(name)
+        val pathDirs = System.getenv("PATH").orEmpty().split(File.pathSeparator)
+        for (dir in pathDirs) {
+            if (dir.isBlank()) continue
+            for (candidate in candidates) {
+                val file = File(dir, candidate)
+                if (file.isFile && file.canExecute()) return file.absolutePath
+            }
+        }
+        return null
+    }
+
+    private fun runTool(vararg command: String): String {
+        val process = ProcessBuilder(*command).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        val exit = process.waitFor()
+        assertEquals("Command failed (${command.joinToString(" ")}): $output", 0, exit)
+        return output
     }
 
     private fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -372,6 +548,7 @@ class FastDownloaderBenchmark {
     ) : AutoCloseable {
         private val serverSocket = ServerSocket(0, 64, InetAddress.getByName("127.0.0.1"))
         private val pool = Executors.newCachedThreadPool()
+        private val openSockets = java.util.concurrent.ConcurrentLinkedQueue<Socket>()
         private val activeConcurrent = AtomicInteger()
         val peakConcurrent = AtomicInteger()
         val totalRequests = AtomicInteger()
@@ -388,7 +565,14 @@ class FastDownloaderBenchmark {
                     } catch (_: SocketException) {
                         break
                     }
-                    pool.submit { handleConnection(client) }
+                    openSockets.add(client)
+                    pool.submit {
+                        try {
+                            handleConnection(client)
+                        } finally {
+                            openSockets.remove(client)
+                        }
+                    }
                 }
             }
         }
@@ -534,7 +718,11 @@ class FastDownloaderBenchmark {
 
         override fun close() {
             serverSocket.close()
+            for (sock in openSockets) {
+                val _ = runCatching { sock.close() }
+            }
             pool.shutdownNow()
+            pool.awaitTermination(5, TimeUnit.SECONDS)
         }
     }
 }
