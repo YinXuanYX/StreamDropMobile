@@ -90,6 +90,39 @@ class FastYouTubeExtractorTest {
         assertEquals(listOf("CgOldVisitor", null, "CgNewVisitor"), visitors.toList())
     }
 
+    @Test fun refreshVisitorDiscardsValidCachedVisitorMintsPersistsAndUsesFreshOne() = runBlocking {
+        val visitorFile = File(temp.root, "yt-visitor.txt")
+        visitorFile.writeText("${System.currentTimeMillis()}\nCgStaleVisitor")
+        val requests = CopyOnWriteArrayList<Request>()
+        var mintCount = 0
+        val client = fakeClient { request ->
+            requests += request
+            if (request.url.encodedPath.endsWith("visitor_id")) {
+                mintCount++
+                """{"responseContext":{"visitorData":"CgFreshVisitor$mintCount"}}"""
+            } else response()
+        }
+
+        val extractor = FastYouTubeExtractor(temp.root, client)
+        val refreshed = requireNotNull(extractor.extract(source, refreshVisitor = true))
+        assertEquals(id, refreshed.info.id)
+        assertEquals(listOf("visitor_id", "player"), requests.map { it.url.pathSegments.last() })
+        assertEquals("CgFreshVisitor1", requests.last().header("X-Goog-Visitor-Id"))
+        assertEquals("CgFreshVisitor1", visitorFile.readLines()[1])
+
+        val reused = requireNotNull(FastYouTubeExtractor(temp.root, client).extract(source))
+        assertEquals(id, reused.info.id)
+        assertEquals(listOf("visitor_id", "player", "player"), requests.map { it.url.pathSegments.last() })
+        assertEquals("CgFreshVisitor1", requests.last().header("X-Goog-Visitor-Id"))
+
+        val refreshedFromMemory = requireNotNull(extractor.extract(source, refreshVisitor = true))
+        assertEquals(id, refreshedFromMemory.info.id)
+        assertEquals(listOf("visitor_id", "player", "player", "visitor_id", "player"), requests.map { it.url.pathSegments.last() })
+        assertEquals("CgFreshVisitor2", requests.last().header("X-Goog-Visitor-Id"))
+        assertEquals("CgFreshVisitor2", visitorFile.readLines()[1])
+        assertTrue(requests.none { it.header("X-Goog-Visitor-Id") == "CgStaleVisitor" })
+    }
+
     @Test fun expiredVisitorFallsBackToServiceWorkerAndAgeCheckIsNotRetried() = runBlocking {
         File(temp.root, "yt-visitor.txt").writeText("${System.currentTimeMillis() - 21_600_000}\nCgOldVisitor")
         val requests = CopyOnWriteArrayList<Request>()

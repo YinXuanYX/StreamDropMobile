@@ -251,4 +251,27 @@ class ExtractionCacheTest {
         assertEquals("2", byName.getValue("extra").value)
         assertEquals("/v", byName.getValue("extra").path)
     }
+
+    @Test fun infersH264VcodecForArchiveOrgFormatsWithoutVcodec() {
+        val (streams, _) = parseYtDlpDirectStreams(
+            """{"formats":[
+                {"format_id":"archive-mp4","url":"https://archive.org/download/item/video.mp4","protocol":"https",
+                 "ext":"mp4","format":"h.264","filesize":5242880},
+                {"format_id":"archive-null","url":"https://archive.org/download/item/video2.mp4","protocol":"https",
+                 "ext":"mp4","format":"H.264","vcodec":null},
+                {"format_id":"audio-only","url":"https://archive.org/download/item/audio.m4a","protocol":"https",
+                 "ext":"m4a","format":"h.264","vcodec":"none","acodec":"mp4a.40.2"},
+                {"format_id":"explicit-codec","url":"https://archive.org/download/item/vp9.webm","protocol":"https",
+                 "ext":"webm","format":"h.264","vcodec":"vp9"},
+                {"format_id":"unknown-format","url":"https://archive.org/download/item/other.mp4","protocol":"https",
+                 "ext":"mp4","format":"MPEG4"}
+            ]}""",
+            now
+        )
+        assertEquals("h264", streams.getValue("archive-mp4").vcodec)
+        assertEquals("h264", streams.getValue("archive-null").vcodec)
+        assertNull(streams.getValue("audio-only").vcodec)
+        assertEquals("vp9", streams.getValue("explicit-codec").vcodec)
+        assertNull(streams.getValue("unknown-format").vcodec)
+    }
 }
