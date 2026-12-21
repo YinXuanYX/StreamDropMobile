@@ -423,6 +423,9 @@ internal class Engine private constructor(private val context: Context) {
                 synchronized(extractionCache) {
                     if (extractionCache.get(key) === cached) extractionCache.invalidate(key)
                 }
+                if (onFallback != null && !onFallback()) {
+                    return@use EngineExit(-1, exit.stdout, "", canceled = true)
+                }
             }
             attempt(YoutubeDLRequest(spec.url).addCommands(argv))
         }

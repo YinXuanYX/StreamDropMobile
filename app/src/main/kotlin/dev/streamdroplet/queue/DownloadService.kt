@@ -430,14 +430,19 @@ internal class DownloadService : Service() {
         }
 
         suspend fun onFallback(): Boolean {
-            if (canceled || interruption != null) return false
-            val currentStage = job.stage
+            if (synchronized(stateLock) { canceled || interruption != null }) return false
+            val currentStage = synchronized(stateLock) { job.stage }
             if (currentStage == JobStage.DOWNLOADING || currentStage == JobStage.PROCESSING) {
                 if (!move(JobEvent.FALLBACK_TRANSFER)) return false
             }
+            if (synchronized(stateLock) { canceled || interruption != null }) return false
             progress = aggregator.reset()
             report(stageChanged = true)
-            if (pausesForWifi(job.stage, wifiOnly, network.current)) {
+            if (synchronized(stateLock) { canceled || interruption != null }) return false
+            val currentWifiOnly = wifiOnlyChanges.first()
+            wifiOnly = currentWifiOnly
+            val latestStage = synchronized(stateLock) { job.stage }
+            if (pausesForWifi(latestStage, currentWifiOnly, network.current)) {
                 Log.i("StreamDroplet", "metered network before fallback, pausing job=${job.jobId} attempt=${job.attempt}")
                 interrupt(Interruption.WIFI_LOST)
                 return false
