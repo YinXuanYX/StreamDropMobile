@@ -86,6 +86,16 @@ jobs:
         if: always()
         run: rm -f "${RUNNER_TEMP}/release.jks"
 
+      - name: Read release notes
+        id: notes
+        shell: bash
+        run: |
+          {
+            echo 'text<<RELEASE_NOTES_END'
+            cat RELEASE_NOTES.md
+            echo 'RELEASE_NOTES_END'
+          } >> "$GITHUB_OUTPUT"
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -93,6 +103,8 @@ jobs:
           name: StreamDroplet ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           body: |
+            ${{ steps.notes.outputs.text }}
+
             ### Direct APK download
 
             - **[Download StreamDroplet-arm64-v8a.apk](https://github.com/YinXuanYX/StreamDropMobile/releases/download/${{ steps.meta.outputs.tag }}/StreamDroplet-arm64-v8a.apk)** (~83 MB). Recommended for most Android 10+ phones.
