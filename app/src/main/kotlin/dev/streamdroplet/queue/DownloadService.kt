@@ -441,7 +441,10 @@ internal class DownloadService : Service() {
             if (synchronized(stateLock) { canceled || interruption != null }) return false
             val currentWifiOnly = wifiOnlyChanges.first()
             wifiOnly = currentWifiOnly
-            val latestStage = synchronized(stateLock) { job.stage }
+            val (stopped, latestStage) = synchronized(stateLock) {
+                (canceled || interruption != null) to job.stage
+            }
+            if (stopped) return false
             if (pausesForWifi(latestStage, currentWifiOnly, network.current)) {
                 Log.i("StreamDroplet", "metered network before fallback, pausing job=${job.jobId} attempt=${job.attempt}")
                 interrupt(Interruption.WIFI_LOST)
