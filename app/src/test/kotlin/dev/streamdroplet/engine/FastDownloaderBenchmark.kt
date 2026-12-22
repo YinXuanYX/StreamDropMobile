@@ -638,6 +638,7 @@ class FastDownloaderBenchmark {
                         val headerText = buildString {
                             append("HTTP/1.1 $status OK\r\n")
                             append("Content-Length: $length\r\n")
+                            append("ETag: \"bench-$id\"\r\n")
                             if (status == 206) append("Content-Range: bytes $start-$end/${payload.size}\r\n")
                             append("Connection: ${if (keepAlive) "keep-alive" else "close"}\r\n\r\n")
                         }
