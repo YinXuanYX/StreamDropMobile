@@ -77,6 +77,9 @@ private val transportHeaders = setOf(
     "host", "connection", "content-length", "transfer-encoding"
 )
 
+private fun resourceKeyHash(url: HttpUrl): String =
+    sha256Hex("${url.scheme.lowercase()}://${url.host.lowercase()}:${url.port}${url.encodedPath}")
+
 private fun sha256Hex(value: String): String =
     MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
@@ -902,7 +905,7 @@ internal class FastDownloader(
                 completed = emptyList()
                 meta = null
             } else {
-                initialValidator = ValidatorState(meta.strongEtag, meta.lastModified, persisted = true)
+                initialValidator = ValidatorState(meta.strongEtag, meta.lastModified, meta.resourceHash, persisted = true)
             }
         } else {
             metaFile.delete()
@@ -994,7 +997,8 @@ internal class FastDownloader(
                             }
                             stream.validateAndRecordValidator(
                                 parseStrongEtag(res.header("ETag")),
-                                parseLastModified(res.header("Last-Modified"))
+                                parseLastModified(res.header("Last-Modified")),
+                                resourceKeyHash(res.request.url)
                             )
                             call.cancel()
                             null
@@ -1031,6 +1035,7 @@ internal class FastDownloader(
         if (lines.firstOrNull() != "v2") return null
         var total: Long? = null
         var urlHash: String? = null
+        var resourceHash: String? = null
         var etag: String? = null
         var lastModified: String? = null
         for (line in lines.drop(1)) {
@@ -1041,12 +1046,13 @@ internal class FastDownloader(
             when (key) {
                 "total" -> total = value.toLongOrNull()
                 "urlHash" -> urlHash = value.takeIf { it.isNotEmpty() }
+                "resourceHash" -> resourceHash = value.takeIf { it.isNotEmpty() }
                 "etag" -> etag = parseStrongEtag(value)
                 "lastModified" -> lastModified = parseLastModified(value)
             }
         }
         if (total != expectedTotal || urlHash == null) return null
-        return StreamMeta(total, urlHash, etag, lastModified)
+        return StreamMeta(total, urlHash, resourceHash, etag, lastModified)
     }
 
     private suspend fun runUnifiedTransfer(streams: List<StreamContext>, reporter: Reporter) = coroutineScope {
@@ -1358,7 +1364,8 @@ internal class FastDownloader(
                             try {
                                 stream.validateAndRecordValidator(
                                     parseStrongEtag(response.header("ETag")),
-                                    parseLastModified(response.header("Last-Modified"))
+                                    parseLastModified(response.header("Last-Modified")),
+                                    resourceKeyHash(response.request.url)
                                 )
                             } catch (error: Exception) {
                                 earlyClose = true
@@ -1385,7 +1392,8 @@ internal class FastDownloader(
                             try {
                                 stream.validateAndRecordValidator(
                                     parseStrongEtag(response.header("ETag")),
-                                    parseLastModified(response.header("Last-Modified"))
+                                    parseLastModified(response.header("Last-Modified")),
+                                    resourceKeyHash(response.request.url)
                                 )
                             } catch (error: Exception) {
                                 earlyClose = true
@@ -1608,6 +1616,7 @@ internal class FastDownloader(
     private data class StreamMeta(
         val total: Long,
         val urlHash: String,
+        val resourceHash: String?,
         val strongEtag: String?,
         val lastModified: String?
     )
@@ -1615,6 +1624,7 @@ internal class FastDownloader(
     private data class ValidatorState(
         val strongEtag: String?,
         val lastModified: String?,
+        val resourceHash: String?,
         val persisted: Boolean
     )
 
@@ -1686,7 +1696,7 @@ internal class FastDownloader(
         val sidecarLock = Any()
         @Volatile var activeUrl: HttpUrl = originalUrl
         @Volatile var singleResponseMode: Boolean = initialSingleResponseMode
-        val isMultiChunkInitial: Boolean = initialChunks.size > 1
+        private val singleChunkInitial: Boolean = initialChunks.size == 1
         val pendingSource = PendingChunkSource(this, initialChunks, completed)
         var uncommittedGroups: Int = 0
         var durableRemainingGroups: Int = 0
@@ -1698,8 +1708,18 @@ internal class FastDownloader(
         private val urlHash: String = sha256Hex(progress.stream.url)
         private val finishNotified = AtomicBoolean(false)
 
-        private fun validatorMatches(state: ValidatorState, respStrongEtag: String?, respLastModified: String?): Boolean =
-            when {
+        fun hasConfirmedValidator(): Boolean = validator?.let {
+            it.persisted && (it.strongEtag != null || it.lastModified != null)
+        } == true
+
+        private fun validatorMatches(
+            state: ValidatorState,
+            respStrongEtag: String?,
+            respLastModified: String?,
+            respResourceHash: String
+        ): Boolean {
+            if (state.resourceHash != null && state.resourceHash != respResourceHash) return false
+            return when {
                 state.strongEtag != null ->
                     respStrongEtag == state.strongEtag &&
                         (state.lastModified == null || respLastModified == state.lastModified)
@@ -1707,14 +1727,23 @@ internal class FastDownloader(
                     respStrongEtag == null && respLastModified == state.lastModified
                 else -> false
             }
+        }
 
-        fun validateAndRecordValidator(respStrongEtag: String?, respLastModified: String?) {
+        fun validateAndRecordValidator(
+            respStrongEtag: String?,
+            respLastModified: String?,
+            respResourceHash: String
+        ) {
             if (singleResponseMode) return
             val hasValidator = respStrongEtag != null || respLastModified != null
             val fast = validator
             if (fast != null && fast.persisted) {
-                if (!validatorMatches(fast, respStrongEtag, respLastModified)) {
-                    throw RepresentationMismatchException(progress.stream.formatId)
+                if (!validatorMatches(fast, respStrongEtag, respLastModified, respResourceHash)) {
+                    throw if (fast.resourceHash != null && fast.resourceHash != respResourceHash) {
+                        UnverifiableRepresentationException(progress.stream.formatId)
+                    } else {
+                        RepresentationMismatchException(progress.stream.formatId)
+                    }
                 }
                 return
             }
@@ -1722,7 +1751,7 @@ internal class FastDownloader(
                 if (singleResponseMode) return
                 val current = validator
                 if (current == null && !hasValidator) {
-                    if (isMultiChunkInitial) {
+                    if (!singleChunkInitial) {
                         throw UnverifiableRepresentationException(progress.stream.formatId)
                     }
                     singleResponseMode = true
@@ -1731,12 +1760,16 @@ internal class FastDownloader(
                     return
                 }
                 val stateToPersist = if (current == null) {
-                    val created = ValidatorState(respStrongEtag, respLastModified, persisted = false)
+                    val created = ValidatorState(respStrongEtag, respLastModified, respResourceHash, persisted = false)
                     validator = created
                     created
                 } else {
-                    if (!validatorMatches(current, respStrongEtag, respLastModified)) {
-                        throw RepresentationMismatchException(progress.stream.formatId)
+                    if (!validatorMatches(current, respStrongEtag, respLastModified, respResourceHash)) {
+                        throw if (current.resourceHash != null && current.resourceHash != respResourceHash) {
+                            UnverifiableRepresentationException(progress.stream.formatId)
+                        } else {
+                            RepresentationMismatchException(progress.stream.formatId)
+                        }
                     }
                     if (current.persisted) return
                     current
@@ -1745,6 +1778,7 @@ internal class FastDownloader(
                     append("v2\n")
                     append("total=").append(progress.total).append('\n')
                     append("urlHash=").append(urlHash).append('\n')
+                    if (stateToPersist.resourceHash != null) append("resourceHash=").append(stateToPersist.resourceHash).append('\n')
                     if (stateToPersist.strongEtag != null) append("etag=").append(stateToPersist.strongEtag).append('\n')
                     if (stateToPersist.lastModified != null) append("lastModified=").append(stateToPersist.lastModified).append('\n')
                 }
@@ -2330,7 +2364,7 @@ internal class FastDownloader(
             var bestBase = 0L
 
             for (group in activeGroups) {
-                if (group.completed || group.hedged || group.stream.singleResponseMode) continue
+                if (group.completed || group.hedged || group.stream.singleResponseMode || !group.stream.hasConfirmedValidator()) continue
                 if (groupNotBeforeNsLocked(group) > nowNs) continue
                 val primary = group.attempts.firstOrNull() ?: continue
                 val base = maxOf(group.reportedUpTo, group.attempts.maxOfOrNull { it.nextOffset } ?: group.start)
@@ -2382,7 +2416,7 @@ internal class FastDownloader(
             var worstScore = -1.0
 
             for (group in activeGroups) {
-                if (group.completed || group.hedged || group.stream.singleResponseMode) continue
+                if (group.completed || group.hedged || group.stream.singleResponseMode || !group.stream.hasConfirmedValidator()) continue
                 if (groupNotBeforeNsLocked(group) > nowNs) continue
                 val primary = group.attempts.firstOrNull() ?: continue
                 if (primary.inBackoff) continue

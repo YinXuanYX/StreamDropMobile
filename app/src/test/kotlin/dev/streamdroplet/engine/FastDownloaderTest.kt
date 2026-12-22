@@ -2262,6 +2262,62 @@ class FastDownloaderTest {
                 )
             }
         }
+
+        run {
+            val singleTotal = 1_572_864
+            val singleA = Random(57).nextBytes(singleTotal)
+            val singleB = Random(58).nextBytes(singleTotal)
+            val hits = AtomicInteger()
+            val work = temp.newFolder("single-chunk-slow-headers-no-validator")
+            FlexibleRangeServer(mapOf("137" to singleA)) { req ->
+                val n = hits.incrementAndGet()
+                if (n == 1) {
+                    Thread.sleep(500)
+                    req.sendFullRange(206, singleA, req.range.first, req.range.last, keepAlive = true)
+                } else {
+                    req.sendFullRange(206, singleB, req.range.first, req.range.last, keepAlive = true)
+                }
+            }.use { server ->
+                val dl = FastDownloader("unused", "", OkHttpClient.Builder().retryOnConnectionFailure(false).build(), maxWorkers = 2)
+                val (file, _) = runBlocking {
+                    withTimeout(10_000) {
+                        dl.transfer(planForUrl("${server.url}/137", singleTotal.toLong()), work) {}
+                    }
+                }
+                val result = file.readBytes()
+                assertTrue(
+                    "1.5 MiB unverifiable transfer must not split before headers arrive",
+                    result.contentEquals(singleA) || result.contentEquals(singleB)
+                )
+            }
+        }
+
+        run {
+            val work = temp.newFolder("stable-redirector-different-resources")
+            val redirectHits = AtomicInteger()
+            FlexibleRangeServer(mapOf("137" to oldData)) { req ->
+                when (req.path) {
+                    "/redirect/137" -> {
+                        val target = if (redirectHits.getAndIncrement() == 0 && req.range.first == 0) "/resA/137" else "/resB/137"
+                        req.sendRedirect(target)
+                    }
+                    "/resA/137" -> req.sendFullRange(206, oldData, req.range.first, req.range.last, keepAlive = true, etag = "\"1\"")
+                    "/resB/137" -> req.sendFullRange(206, newData, req.range.first, req.range.last, keepAlive = true, etag = "\"1\"")
+                    else -> req.sendEmptyStatus(404, keepAlive = false)
+                }
+            }.use { server ->
+                val (file, _) = runBlocking {
+                    withTimeout(10_000) {
+                        downloader.transfer(planForUrl("${server.url}/redirect/137", total.toLong()), work) {}
+                    }
+                }
+                val result = file.readBytes()
+                assertTrue(
+                    "Redirecting different ranges to different resources with colliding ETags must never splice bytes",
+                    result.contentEquals(oldData) || result.contentEquals(newData)
+                )
+            }
+        }
     }
 
     @Test fun completedStreamRevalidationHonorsRetryAfterWithoutDeletingState() {
