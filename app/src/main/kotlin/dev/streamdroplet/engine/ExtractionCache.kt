@@ -12,6 +12,7 @@ import java.security.MessageDigest
 import java.util.Locale
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -290,8 +291,12 @@ internal fun parseYtDlpDirectStreams(
             httpUrl.encodedPath.endsWith(".m3u8", true) || httpUrl.encodedPath.endsWith(".mpd", true)
         ) continue
         val cookies = mergeCookies(rootCookies, parseYtDlpCookies(format.field("cookies"), nowMs))
+        val vcodec = when (format["vcodec"]) {
+            null, JsonNull -> if (format.field("format").equals("h.264", ignoreCase = true)) "h264" else null
+            else -> format.field("vcodec")?.takeUnless { it == "none" }
+        }
         streams[id] = DirectStream(
-            id, url, format.field("ext"), format.field("vcodec")?.takeUnless { it == "none" },
+            id, url, format.field("ext"), vcodec,
             format.field("acodec")?.takeUnless { it == "none" }, format.field("filesize")?.toLongOrNull(),
             headers + format.headers(), isDirectHttp = true, cookies = cookies
         )

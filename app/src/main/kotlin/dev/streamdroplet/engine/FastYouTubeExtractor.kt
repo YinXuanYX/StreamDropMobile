@@ -151,11 +151,11 @@ internal class FastYouTubeExtractor(cacheDir: File, private val client: OkHttpCl
 
     private data class Visitor(val timestamp: Long, val data: String)
 
-    suspend fun extract(url: String): CachedExtraction? {
+    suspend fun extract(url: String, refreshVisitor: Boolean = false): CachedExtraction? {
         val videoId = extractYoutubeVideoId(url) ?: return null
         return withContext(Dispatchers.IO) {
             try {
-                val initial = visitorData()
+                val initial = if (refreshVisitor) visitorData(currentVisitor()) else visitorData()
                 val first = player(videoId, initial)
                 val result = if (first.requiresNewVisitor()) player(videoId, visitorData(initial)) else first
                 parsePlayerResponse(videoId, url, result, USER_AGENT, System.currentTimeMillis())
@@ -166,6 +166,10 @@ internal class FastYouTubeExtractor(cacheDir: File, private val client: OkHttpCl
                 null
             }
         }
+    }
+
+    private suspend fun currentVisitor(): Visitor? = visitorLock.withLock {
+        (visitor ?: readVisitor())?.also { visitor = it }
     }
 
     private fun JsonObject.requiresNewVisitor(): Boolean {

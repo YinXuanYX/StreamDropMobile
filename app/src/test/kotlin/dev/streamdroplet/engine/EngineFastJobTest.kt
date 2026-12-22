@@ -1,6 +1,8 @@
 package dev.streamdroplet.engine
 
 import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -189,5 +191,55 @@ class EngineFastJobTest {
         assertTrue(caught.get())
         assertFalse(ran.get())
         assertTrue(activeJobs.isEmpty())
+    }
+
+    @Test fun stalledContentLengthProbeInsideReadLockCancelsViaActiveJobs() = runBlocking {
+        val lock = EngineLock()
+        val activeJobs = ConcurrentHashMap<String, Job>()
+        val accepted = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val caughtCancellation = AtomicBoolean(false)
+
+        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
+            val acceptThread = Thread {
+                try {
+                    server.accept().use {
+                        accepted.countDown()
+                        release.await(8, TimeUnit.SECONDS)
+                    }
+                } catch (_: IOException) {
+                }
+            }.apply { start() }
+            try {
+                val downloader = FastDownloader("unused", "")
+                val stream = DirectStream(
+                    formatId = "137",
+                    url = "http://127.0.0.1:${server.localPort}/stalled",
+                    ext = "mp4",
+                    vcodec = "avc1",
+                    acodec = null,
+                    contentLength = null,
+                    headers = emptyMap(),
+                    isDirectHttp = true
+                )
+                val runner = launch(Dispatchers.IO) {
+                    try {
+                        runCancellableUnderReadLock(lock, activeJobs, "job-probe-cancel") {
+                            downloader.probeContentLength(stream)
+                        }
+                    } catch (_: CancellationException) {
+                        caughtCancellation.set(true)
+                    }
+                }
+                assertTrue(accepted.await(3, TimeUnit.SECONDS))
+                requireNotNull(activeJobs["job-probe-cancel"]).cancel()
+                withTimeout(2_000) { runner.join() }
+                assertTrue(caughtCancellation.get())
+                assertTrue(activeJobs.isEmpty())
+            } finally {
+                release.countDown()
+                acceptThread.join(2_000)
+            }
+        }
     }
 }

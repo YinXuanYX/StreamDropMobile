@@ -79,6 +79,13 @@ class ProgressAggregator(private val expectedTotalBytes: Long? = null) {
     private var maxFraction = 0f
     private var lastSpeed: Double? = null
 
+    fun reset(): TransferProgress {
+        streams.clear()
+        maxFraction = 0f
+        lastSpeed = null
+        return TransferProgress(bytesTotal = expectedTotalBytes?.takeIf { it > 0L })
+    }
+
     fun onLine(line: ProgressLine): TransferProgress = when (line) {
         is ProgressLine.Download -> onDownload(line)
         is ProgressLine.Postprocess -> {

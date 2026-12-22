@@ -224,4 +224,14 @@ class JobsTest {
             "[sdcard] mounted"
         ).forEach { line -> assertNull(line, Jobs.stageEventForLine(line)) }
     }
+
+    @Test
+    fun fallbackTransferReturnsDownloadingAndProcessingToFetching() {
+        assertEquals(JobStage.FETCHING, Jobs.next(JobStage.DOWNLOADING, JobEvent.FALLBACK_TRANSFER))
+        assertEquals(JobStage.FETCHING, Jobs.next(JobStage.PROCESSING, JobEvent.FALLBACK_TRANSFER))
+        val allowed = setOf(JobStage.DOWNLOADING, JobStage.PROCESSING)
+        froms.filter { it !in allowed }.forEach { stage ->
+            assertNull("$stage", Jobs.next(stage, JobEvent.FALLBACK_TRANSFER))
+        }
+    }
 }

@@ -7,6 +7,7 @@ import android.content.pm.ServiceInfo
 import android.os.IBinder
 import android.os.StatFs
 import android.os.SystemClock
+import android.system.Os
 import android.util.Log
 import dev.streamdroplet.data.JobEntity
 import dev.streamdroplet.data.appSettings
@@ -42,6 +43,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -281,8 +283,9 @@ internal class DownloadService : Service() {
 
     /** With Wi-Fi only on, a metered network stops the transfer and keeps its .part files. Converting needs no data. */
     private suspend fun pauseWhenMetered(download: ActiveDownload) {
-        combine(network.states(), wifiOnlyChanges) { state, wifiOnly -> state to wifiOnly }
-            .first { (state, wifiOnly) -> pausesForWifi(download.job.stage, wifiOnly, state) }
+        combine(network.states(), wifiOnlyChanges, download.stageFlow) { state, wifiOnly, stage ->
+            Triple(state, wifiOnly, stage)
+        }.first { (state, wifiOnly, stage) -> pausesForWifi(stage, wifiOnly, state) }
         Log.i("StreamDroplet", "metered network, pausing job=${download.job.jobId} attempt=${download.job.attempt}")
         download.interrupt(Interruption.WIFI_LOST)
     }
@@ -340,9 +343,14 @@ internal class DownloadService : Service() {
      */
     private fun spaceShortfall(job: JobEntity, workDir: File): String? {
         val expected = job.bytesTotal?.takeIf { it > 0 }?.let { it + it / 10 } ?: UNKNOWN_SIZE_BYTES
-        val needed = (expected - (job.bytesDone ?: 0)).coerceAtLeast(0)
+        val needed = (expected - maxOf(job.bytesDone ?: 0, allocatedBytes(File(workDir, "tmp/sd-fast")))).coerceAtLeast(0)
         val free = StatFs(checkNotNull(workDir.parentFile).path).availableBytes
         return if (free < needed) "Not enough free space: $free bytes free, $needed bytes needed" else null
+    }
+
+    /** The .part files are sparse, so their length says nothing about the space they already use. */
+    private fun allocatedBytes(dir: File): Long = dir.listFiles().orEmpty().sumOf { file ->
+        runCatching { Os.stat(file.path).st_blocks * 512L }.getOrDefault(0L)
     }
 
     private suspend fun runEngine(download: ActiveDownload, request: DownloadRequest, workDir: File) {
@@ -354,7 +362,10 @@ internal class DownloadService : Service() {
             job.sourceUrl, argv, download.processId, workDir, logFile,
             request, claimedAtUtc, job.title, job.uploader
         )
-        val exit = engine.download(spec) { line -> runBlocking { download.onLine(line) } }
+        val exit = engine.download(
+            spec = spec,
+            onFallback = { download.onFallback() }
+        ) { line -> runBlocking { download.onLine(line) } }
         if (exit.canceled || download.canceled || download.interruption != null) return
         check(exit.exitCode == 0) { exit.stderr.ifBlank { "yt-dlp exited with ${exit.exitCode}" } }
     }
@@ -363,6 +374,7 @@ internal class DownloadService : Service() {
         private val stateLock = Any()
         @Volatile var job: JobEntity = job
             private set
+        val stageFlow = MutableStateFlow(job.stage)
         @Volatile var progress = TransferProgress(job.bytesDone, job.bytesTotal)
             private set
         @Volatile var skippedCover = false
@@ -385,6 +397,7 @@ internal class DownloadService : Service() {
                 if (canceled) return
                 canceled = true
                 job = job.copy(stage = JobStage.CANCELING)
+                stageFlow.value = JobStage.CANCELING
             }
             postActive()
             withContext(Dispatchers.IO) { stopEngine() }
@@ -417,8 +430,33 @@ internal class DownloadService : Service() {
             return synchronized(stateLock) {
                 if (canceled) return@synchronized false
                 job = current.copy(stage = stage)
+                stageFlow.value = stage
                 true
             }
+        }
+
+        suspend fun onFallback(): Boolean {
+            if (synchronized(stateLock) { canceled || interruption != null }) return false
+            val currentStage = synchronized(stateLock) { job.stage }
+            if (currentStage == JobStage.DOWNLOADING || currentStage == JobStage.PROCESSING) {
+                if (!move(JobEvent.FALLBACK_TRANSFER)) return false
+            }
+            if (synchronized(stateLock) { canceled || interruption != null }) return false
+            progress = aggregator.reset()
+            report(stageChanged = true)
+            if (synchronized(stateLock) { canceled || interruption != null }) return false
+            val currentWifiOnly = wifiOnlyChanges.first()
+            wifiOnly = currentWifiOnly
+            val (stopped, latestStage) = synchronized(stateLock) {
+                (canceled || interruption != null) to job.stage
+            }
+            if (stopped) return false
+            if (pausesForWifi(latestStage, currentWifiOnly, network.current)) {
+                Log.i("StreamDroplet", "metered network before fallback, pausing job=${job.jobId} attempt=${job.attempt}")
+                interrupt(Interruption.WIFI_LOST)
+                return false
+            }
+            return true
         }
 
         suspend fun onLine(line: String) {
