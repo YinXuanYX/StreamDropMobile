@@ -406,7 +406,8 @@ internal class Engine private constructor(private val context: Context) {
                     synchronized(extractionCache) {
                         if (extractionCache.get(key) === cached) extractionCache.invalidate(key)
                     }
-                    File(spec.workDir, "tmp/sd-fast").deleteRecursively()
+                    // After an outage the job can wait for a network, and its next attempt resumes these bytes.
+                    if (error !is TransferInterruptedException) File(spec.workDir, "tmp/sd-fast").deleteRecursively()
                     File(spec.workDir, "outputs.txt").delete()
                     File(spec.workDir, "playlist-index.txt").delete()
                     if (onFallback != null && !onFallback()) {

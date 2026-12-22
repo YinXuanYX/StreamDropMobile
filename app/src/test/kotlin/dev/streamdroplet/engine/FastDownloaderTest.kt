@@ -20,6 +20,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -30,11 +31,15 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import okhttp3.Cookie
+import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
@@ -524,8 +529,8 @@ class FastDownloaderTest {
             firstLine.await(3, TimeUnit.SECONDS)
             206
         }.use { server ->
-            val urlHash = urlHash("${server.url}/137?sig=secret")
-            File(temp.root, "stream-137.meta").writeText("v2\ntotal=${data.size}\nurlHash=$urlHash\netag=\"v1\"\n")
+            val url = "${server.url}/137?sig=secret"
+            File(temp.root, "stream-137.meta").writeText(metaText(data.size, url, "\"v1\""))
             val lines = mutableListOf<String>()
             val result = transfer(server) {
                 lines.add(it)
@@ -536,7 +541,7 @@ class FastDownloaderTest {
             assertArrayEquals(data, result.first.readBytes())
             val metaText = File(temp.root, "stream-137.meta").readText()
             assertFalse("Signed URL must not be persisted in .meta", metaText.contains("sig=secret"))
-            assertTrue(metaText.contains("urlHash=$urlHash"))
+            assertTrue(metaText.contains("urlHash=${hex(url)}"))
             transfer(server)
             assertEquals(1, server.requests.size)
         }
@@ -864,7 +869,8 @@ class FastDownloaderTest {
                 }
                 assertEquals("finished", events.last().status)
                 assertEquals(total.toLong(), events.last().downloadedBytes)
-                assertEquals(2, File(workDir, "stream-137.chunks").readLines().drop(1).size)
+                val committed = File(workDir, "stream-137.chunks").readLines().drop(1).filterNot { '-' in it }
+                assertEquals("Each chunk commits once, beside any partial ranges", listOf("0", "1"), committed.sorted())
             } finally {
                 releaseStall.countDown()
             }
@@ -935,7 +941,7 @@ class FastDownloaderTest {
             firstLine.await(3, TimeUnit.SECONDS)
             206
         }.use { server ->
-            File(workDir, "stream-137.meta").writeText("v2\ntotal=$total\nurlHash=${urlHash("${server.url}/137?test=1")}\netag=\"v1\"\n")
+            File(workDir, "stream-137.meta").writeText(metaText(total, "${server.url}/137?test=1", "\"v1\""))
             val lines = mutableListOf<String>()
             val (picture, _) = runBlocking {
                 withTimeout(10_000) {
@@ -966,7 +972,7 @@ class FastDownloaderTest {
         File(legacyDir, "stream-137.chunks").writeText("v1 $largeTotal ${legacyChunks.size}\n0\n1\n2\n3\n4\n5\n")
 
         RangeServer(mapOf("137" to largeData), etag = "\"v2\"").use { server ->
-            File(legacyDir, "stream-137.meta").writeText("v2\ntotal=$largeTotal\nurlHash=${urlHash("${server.url}/137?test=1")}\netag=\"v2\"\n")
+            File(legacyDir, "stream-137.meta").writeText(metaText(largeTotal, "${server.url}/137?test=1", "\"v2\""))
             val (picture, _) = runBlocking {
                 withTimeout(10_000) {
                     FastDownloader("unused", "").transfer(planForUrl("${server.url}/137?test=1", largeTotal.toLong()), legacyDir) {}
@@ -1084,8 +1090,8 @@ class FastDownloaderTest {
         )
 
         FlexibleRangeServer(mapOf("137" to data)) { req ->
-            when (req.path) {
-                "/stale/137" -> when (req.range) {
+            when (req.query) {
+                "sig=stale" -> when (req.range) {
                     chunk0 -> req.sendFullRange(206, data, req.range.first, req.range.last, keepAlive = true, etag = "\"v1\"")
                     chunk2 -> {
                         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
@@ -1101,13 +1107,13 @@ class FastDownloaderTest {
                         req.sendEmptyStatus(403, keepAlive = false)
                     }
                 }
-                "/fresh/137" -> req.sendFullRange(206, data, req.range.first, req.range.last, keepAlive = true, etag = "\"v1\"")
+                "sig=fresh" -> req.sendFullRange(206, data, req.range.first, req.range.last, keepAlive = true, etag = "\"v1\"")
                 else -> req.sendEmptyStatus(404, keepAlive = false)
             }
         }.use { server ->
             val lines = mutableListOf<String>()
-            val initialPlan = planForUrl("${server.url}/stale/137", total.toLong())
-            val refreshedPlan = planForUrl("${server.url}/fresh/137", total.toLong())
+            val initialPlan = planForUrl("${server.url}/137?sig=stale", total.toLong())
+            val refreshedPlan = planForUrl("${server.url}/137?sig=fresh", total.toLong())
             runBlocking {
                 withTimeout(15_000) {
                     muxDownloader.download(
@@ -1123,8 +1129,8 @@ class FastDownloaderTest {
                 }
             }
             assertEquals(1, refreshCalls.get())
-            val freshRequests = server.requests.filter { it.path == "/fresh/137" }
-            assertTrue("Expected refreshed URL to restart safely from chunk 0", freshRequests.any { it.range == chunk0 })
+            val freshRequests = server.requests.filter { it.query == "sig=fresh" }
+            assertFalse("Chunk 0 must be kept across a re-signed URL: $freshRequests", freshRequests.any { it.range.first == 0 })
             assertTrue("Expected chunk 2 fetched from refreshed URL: $freshRequests",
                 freshRequests.any { it.range == chunk2 })
             assertFalse("Expected fast staging dir removed after mux", File(work, "tmp/sd-fast").exists())
@@ -1563,7 +1569,9 @@ class FastDownloaderTest {
 
         FlexibleRangeServer(mapOf("140" to audioBytes)) { req ->
             when (req.path) {
-                "/stale/140" -> when (req.range) {
+                "/140" -> if (req.query == "sig=fresh") {
+                    req.sendFullRange(206, audioBytes, req.range.first, req.range.last, keepAlive = true, etag = "\"a1\"")
+                } else when (req.range) {
                     chunk0 -> req.sendFullRange(206, audioBytes, req.range.first, req.range.last, keepAlive = true, etag = "\"a1\"")
                     chunk2 -> {
                         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
@@ -1579,19 +1587,18 @@ class FastDownloaderTest {
                         req.sendEmptyStatus(403, keepAlive = false)
                     }
                 }
-                "/fresh/140" -> req.sendFullRange(206, audioBytes, req.range.first, req.range.last, keepAlive = true, etag = "\"a1\"")
                 "/cover.jpg" -> req.sendFullRange(200, coverBytes, 0, coverBytes.size - 1, keepAlive = true)
                 else -> req.sendEmptyStatus(404, keepAlive = false)
             }
         }.use { server ->
             val initialPlan = FastPlan.Audio(
                 output = OutputChoice.Audio(AudioFormat.M4A, null),
-                audio = audio.copy(url = "${server.url}/stale/140", contentLength = total.toLong(), headers = emptyMap()),
+                audio = audio.copy(url = "${server.url}/140?sig=stale", contentLength = total.toLong(), headers = emptyMap()),
                 coverUrl = "${server.url}/cover.jpg",
                 info = info
             )
             val refreshedPlan = initialPlan.copy(
-                audio = initialPlan.audio.copy(url = "${server.url}/fresh/140")
+                audio = initialPlan.audio.copy(url = "${server.url}/140?sig=fresh")
             )
             val lines = mutableListOf<String>()
             runBlocking {
@@ -1609,8 +1616,8 @@ class FastDownloaderTest {
                 }
             }
             assertEquals(1, refreshCalls.get())
-            val freshRequests = server.requests.filter { it.path == "/fresh/140" }
-            assertTrue("Expected refreshed audio URL to restart safely from chunk 0", freshRequests.any { it.range == chunk0 })
+            val freshRequests = server.requests.filter { it.query == "sig=fresh" }
+            assertFalse("Chunk 0 must be kept across a re-signed URL: $freshRequests", freshRequests.any { it.range.first == 0 })
             assertTrue("Chunk 2 must be fetched from refreshed URL", freshRequests.any { it.range == chunk2 })
             assertFalse(File(work, "tmp/sd-fast").exists())
             assertTrue(lines.contains("[sdpp] ExtractAudio started"))
@@ -2106,7 +2113,7 @@ class FastDownloaderTest {
 
         run {
             val work = temp.newFolder("resume-same-url-no-validator")
-            val streamUrlPlaceholder = "v2\ntotal=$total\nurlHash=same\n"
+            val streamUrlPlaceholder = metaText(total, "http://same.example/137", null)
             File(work, "stream-137.part").writeBytes(oldData.copyOf(half).copyOf(total))
             File(work, "stream-137.chunks").writeText("v1 $total 2\n0\n")
             File(work, "stream-137.meta").writeText(streamUrlPlaceholder)
@@ -2127,12 +2134,11 @@ class FastDownloaderTest {
             val work = temp.newFolder("refresh-completed-stale-etag")
             File(work, "stream-140.part").writeBytes(oldData)
             File(work, "stream-140.chunks").writeText("v1 $total 2\n0\n1\n")
-            File(work, "stream-140.meta").writeText("v2\ntotal=$total\nurlHash=old\netag=\"a1\"\n")
             FlexibleRangeServer(mapOf("140" to newData)) { req ->
                 req.sendFullRange(206, newData, req.range.first, req.range.last, keepAlive = true, etag = "\"a2\"")
             }.use { server ->
                 val url = "${server.url}/fresh/140"
-                File(work, "stream-140.meta").writeText("v2\ntotal=$total\nurlHash=${urlHash(url)}\netag=\"a1\"\n")
+                File(work, "stream-140.meta").writeText(metaText(total, url, "\"a1\""))
                 val plan = FastPlan.Audio(
                     OutputChoice.Audio(AudioFormat.M4A, null),
                     audio.copy(url = url, contentLength = total.toLong(), headers = emptyMap()),
@@ -2225,7 +2231,7 @@ class FastDownloaderTest {
             val work = temp.newFolder("resume-changed-url-completed-video")
             File(work, "stream-137.part").writeBytes(oldData)
             File(work, "stream-137.chunks").writeText("v1 $total 2\n0\n1\n")
-            File(work, "stream-137.meta").writeText("v2\ntotal=$total\nurlHash=${urlHash("http://old.example/137")}\netag=\"1\"\n")
+            File(work, "stream-137.meta").writeText(metaText(total, "http://old.example/137", "\"1\""))
             FlexibleRangeServer(mapOf("137" to newData, "140" to newData)) { req ->
                 req.sendFullRange(206, newData, req.range.first, req.range.last, keepAlive = true, etag = "\"1\"")
             }.use { server ->
@@ -2344,7 +2350,7 @@ class FastDownloaderTest {
             val url = "${server.url}/fresh/140"
             File(work, "stream-140.part").writeBytes(data)
             File(work, "stream-140.chunks").writeText("v1 $total 2\n0\n1\n")
-            File(work, "stream-140.meta").writeText("v2\ntotal=$total\nurlHash=${urlHash(url)}\netag=\"a1\"\n")
+            File(work, "stream-140.meta").writeText(metaText(total, url, "\"a1\""))
             val plan = FastPlan.Audio(
                 OutputChoice.Audio(AudioFormat.M4A, null),
                 audio.copy(url = url, contentLength = total.toLong(), headers = emptyMap()),
@@ -2642,6 +2648,260 @@ class FastDownloaderTest {
         }
     }
 
+    @Test fun outageOfSeveralSecondsKeepsProgressAndFinishesByteExact() {
+        val total = 32 shl 20
+        val data = Random(61).nextBytes(total)
+        val offline = AtomicBoolean(false)
+        val sent = AtomicLong()
+        FlexibleRangeServer(mapOf("137" to data)) { req ->
+            if (offline.get()) return@FlexibleRangeServer false
+            val keep = req.sendPacedRange(data, req.range.first, req.range.last, 2_000_000L, etag = "\"v1\"")
+            sent.addAndGet((req.range.last - req.range.first + 1).toLong())
+            keep
+        }.use { server ->
+            val work = temp.newFolder("outage")
+            val port = server.url.substringAfterLast(':')
+            val dl = FastDownloader("unused", "", loopbackClient(offline::get))
+            val doneBytes = AtomicLong()
+            val file = runBlocking {
+                withTimeout(45_000) {
+                    val transfer = async(Dispatchers.IO) {
+                        dl.transfer(planForUrl("http://cdn.test:$port/137", total.toLong()), work) { line ->
+                            (Progress.parse(line) as? ProgressLine.Download)?.downloadedBytes?.let(doneBytes::set)
+                        }.first
+                    }
+                    while (doneBytes.get() < total / 3) delay(20)
+                    offline.set(true)
+                    server.dropConnections()
+                    delay(4_000)
+                    assertTrue("Transfer must outlive the outage", transfer.isActive)
+                    val before = server.requests.size
+                    offline.set(false)
+                    val result = transfer.await()
+                    val refetched = server.requests.drop(before).filter { it.range.first == 0 }
+                    assertTrue("Outage must not restart the file: $refetched", refetched.isEmpty())
+                    result
+                }
+            }
+            assertArrayEquals(sha256(data), sha256(file))
+        }
+    }
+
+    @Test fun outagePastTheRetryWindowKeepsStateForTheNextAttempt() {
+        val total = 10 shl 20
+        val data = Random(62).nextBytes(total)
+        val offline = AtomicBoolean(false)
+        val chunk0 = planInitialSegments(total.toLong())[0].let { it.first.toInt()..it.last.toInt() }
+        val work = temp.newFolder("outage-window")
+        val fastDir = File(work, "tmp/sd-fast")
+        val sidecar = File(fastDir, "stream-137.chunks")
+        val spec = DownloadSpec(
+            request.source.input, emptyList(), "outage-window", work, File(work, "job.log"),
+            request.copy(streams = StreamPick("137", null, false), embedMetadata = false)
+        )
+        FlexibleRangeServer(mapOf("137" to data)) { req ->
+            if (req.range != chunk0 && req.query == "sig=1") {
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (System.nanoTime() < deadline) {
+                    if (sidecar.isFile && sidecar.readText().lines().drop(1).contains("0")) break
+                    Thread.sleep(10)
+                }
+                offline.set(true)
+                return@FlexibleRangeServer false
+            }
+            req.sendFullRange(206, data, req.range.first, req.range.last, keepAlive = false, etag = "\"v1\"")
+        }.use { server ->
+            val port = server.url.substringAfterLast(':')
+            val dl = FastDownloader(
+                createFakeMuxScript().absolutePath, "", loopbackClient(offline::get), maxWorkers = 3, retryWindowMs = 1_000L
+            )
+            assertThrows(TransferInterruptedException::class.java) {
+                runBlocking {
+                    withTimeout(15_000) { dl.download(planForUrl("http://cdn.test:$port/137?sig=1", total.toLong()), spec) {} }
+                }
+            }
+            assertTrue("A network failure must keep finished chunks", sidecar.readLines().drop(1).contains("0"))
+
+            offline.set(false)
+            runBlocking {
+                withTimeout(15_000) { dl.download(planForUrl("http://cdn.test:$port/137?sig=2", total.toLong()), spec) {} }
+            }
+            assertFalse(server.requests.any { it.query == "sig=2" && it.range.first == 0 })
+            assertArrayEquals(sha256(data), sha256(File(File(work, "outputs.txt").readText().trim())))
+        }
+    }
+
+    @Test fun reSignedUrlResumesFinishedChunksAndRevalidatesFinishedStreams() {
+        val total = 2 shl 20
+        val half = total / 2
+        val videoData = Random(63).nextBytes(total)
+        val audioData = Random(64).nextBytes(total)
+        val modified = "Mon, 07 Dec 2026 07:05:04 GMT"
+
+        fun resume(name: String, savedQuery: String, savedHost: String, freshQuery: String, freshHost: String, audioModified: String) =
+            FlexibleRangeServer(mapOf("137" to videoData, "140" to audioData)) { req ->
+                val isVideo = "itag=137" in req.query
+                val stamp = if (!isVideo && "sig=new" in req.query) audioModified else modified
+                req.sendFullRange(
+                    206, if (isVideo) videoData else audioData, req.range.first, req.range.last,
+                    keepAlive = true, lastModified = stamp
+                )
+            }.use { server ->
+                val port = server.url.substringAfterLast(':')
+                fun plan(host: String, query: String) = FastPlan.Video(
+                    output,
+                    video.copy(url = "http://$host:$port/videoplayback?itag=137&$query", contentLength = total.toLong(), headers = emptyMap()),
+                    audio.copy(url = "http://$host:$port/videoplayback?itag=140&$query", contentLength = total.toLong(), headers = emptyMap()),
+                    false,
+                    info
+                )
+                val work = temp.newFolder(name)
+                val dl = FastDownloader("unused", "", loopbackClient())
+                runBlocking { withTimeout(10_000) { dl.transfer(plan(savedHost, savedQuery), work) {} } }
+                File(work, "stream-137.chunks").writeText("v1 $total 2\n0\n")
+                val before = server.requests.size
+                val (vf, af) = runBlocking { withTimeout(10_000) { dl.transfer(plan(freshHost, freshQuery), work) {} } }
+                assertArrayEquals(sha256(videoData), sha256(vf))
+                assertArrayEquals(sha256(audioData), sha256(requireNotNull(af)))
+                val later = server.requests.drop(before)
+                later.filter { "itag=137" in it.query }.map { it.range } to later.filter { "itag=140" in it.query }.map { it.range }
+            }
+
+        val missing = listOf(half until total)
+        val probe = listOf(0..0)
+        val saved = "lmt=17&clen=$total&sig=old&expire=1"
+        val signedAgain = "lmt=17&clen=$total&sig=new&expire=2"
+        assertEquals("Same host, new signature", missing to probe,
+            resume("resign-same-host", saved, "rr1.test", signedAgain, "rr1.test", modified))
+        assertEquals("YouTube may answer from another host", missing to probe,
+            resume("resign-youtube-host", saved, "rr1.googlevideo.com", signedAgain, "rr5.googlevideo.com", modified))
+
+        val (reuploadedVideo, reuploadedAudio) = resume(
+            "resign-youtube-other-file", saved, "rr1.googlevideo.com",
+            "lmt=18&clen=$total&sig=new&expire=2", "rr1.googlevideo.com", modified
+        )
+        assertTrue("Another lmt is another file: $reuploadedVideo", reuploadedVideo.any { it.first == 0 && it.last > 0 })
+        assertTrue("Another lmt is another file: $reuploadedAudio", reuploadedAudio.any { it.first == 0 && it.last > 0 })
+
+        val (_, otherHostAudio) = resume("resign-unknown-host", saved, "rr1.test", signedAgain, "rr5.test", modified)
+        assertTrue("Last-Modified alone cannot vouch for another host: $otherHostAudio", otherHostAudio.any { it.first == 0 && it.last > 0 })
+
+        val (_, changedAudio) = resume(
+            "resign-changed-audio", saved, "rr1.test", signedAgain, "rr1.test", "Tue, 08 Dec 2026 07:05:04 GMT"
+        )
+        assertTrue("A finished stream whose file changed must restart: $changedAudio", changedAudio.any { it.first == 0 && it.last > 0 })
+    }
+
+    @Test fun interruptedChunkResumesFromItsSavedBytes() {
+        val total = 24 shl 20
+        val data = Random(68).nextBytes(total)
+        FlexibleRangeServer(mapOf("137" to data)) { req ->
+            req.sendPacedRange(data, req.range.first, req.range.last, 12_000_000L, etag = "\"v1\"")
+        }.use { server ->
+            val work = temp.newFolder("partial-chunk")
+            val dl = FastDownloader("unused", "", maxWorkers = 1)
+            val doneBytes = AtomicLong()
+            runBlocking {
+                val job = launch(Dispatchers.IO) {
+                    dl.transfer(planForUrl("${server.url}/137?sig=1", total.toLong()), work) { line ->
+                        (Progress.parse(line) as? ProgressLine.Download)?.downloadedBytes?.let(doneBytes::set)
+                    }
+                }
+                withTimeout(10_000) { while (doneBytes.get() < total / 2) delay(10) }
+                job.cancelAndJoin()
+            }
+            val before = server.requests.size
+            val (file, _) = runBlocking {
+                withTimeout(15_000) { dl.transfer(planForUrl("${server.url}/137?sig=2", total.toLong()), work) {} }
+            }
+            val resumedAt = server.requests.drop(before).minOf { it.range.first }
+            assertTrue("The second chunk must resume mid-way, not at ${8 shl 20}: $resumedAt", resumedAt >= (total * 0.45).toInt())
+            assertArrayEquals(sha256(data), sha256(file))
+        }
+    }
+
+    @Test fun identicalMirrorsStayParallelButUnprovenOnesNeverSplice() {
+        val total = 12 shl 20
+        val data = Random(65).nextBytes(total)
+        val other = Random(66).nextBytes(total)
+        val modified = "Wed, 03 Dec 2014 05:27:21 GMT"
+
+        fun run(name: String, mirrorData: ByteArray, mirrorModified: String?): Pair<ByteArray, List<IntRange>> {
+            val hops = AtomicInteger()
+            fun serve(req: FlexRequest, payload: ByteArray, stamp: String?) = req.sendPacedRange(
+                payload, req.range.first, req.range.last, 8_000_000L, etag = "\"547e9f39\"", lastModified = stamp
+            )
+            return FlexibleRangeServer(mapOf("137" to data)) { serve(it, data, modified.takeIf { mirrorModified != null }) }.use { first ->
+                FlexibleRangeServer(mapOf("137" to mirrorData)) { serve(it, mirrorData, mirrorModified) }.use { second ->
+                    FlexibleRangeServer(mapOf("137" to data)) { req ->
+                        val target = if (hops.incrementAndGet() % 2 == 0) second else first
+                        req.sendRedirect("${target.url}/0/items/137")
+                    }.use { redirector ->
+                        val (file, _) = runBlocking {
+                            withTimeout(20_000) {
+                                downloader.transfer(planForUrl("${redirector.url}/download/137", total.toLong()), temp.newFolder(name)) {}
+                            }
+                        }
+                        if (mirrorModified == modified) {
+                            assertTrue("Both mirrors must serve ranges", first.requests.isNotEmpty() && second.requests.isNotEmpty())
+                        }
+                        sha256(file) to redirector.requests.map { it.range }
+                    }
+                }
+            }
+        }
+
+        val whole = 0 until total
+        val (mirrored, ranges) = run("mirror-identical", data, modified)
+        assertArrayEquals(sha256(data), mirrored)
+        assertFalse("Identical mirrors must not collapse to one connection: $ranges", whole in ranges)
+
+        for ((name, stamp) in listOf("mirror-etag-only" to null, "mirror-other-date" to "Thu, 04 Dec 2014 05:27:21 GMT")) {
+            val (hash, _) = run(name, other, stamp)
+            assertTrue("$name must be one whole file, never a mix",
+                hash.contentEquals(sha256(data)) || hash.contentEquals(sha256(other)))
+        }
+    }
+
+    @Test fun scopedCookiesFollowSubdomainRedirectsButRawHeadersDoNot() {
+        val data = Random(67).nextBytes(4096)
+        val cdnHeaders = ConcurrentLinkedQueue<Map<String, String>>()
+        FlexibleRangeServer(mapOf("137" to data)) { req ->
+            cdnHeaders.add(req.headers)
+            req.sendFullRange(206, data, req.range.first, req.range.last, keepAlive = true, etag = "\"v1\"")
+        }.use { cdn ->
+            val cdnPort = cdn.url.substringAfterLast(':')
+            fun fetch(name: String, host: String, cookies: List<Cookie>) =
+                FlexibleRangeServer(mapOf("137" to data)) { it.sendRedirect("http://$host:$cdnPort/f") }.use { origin ->
+                    cdnHeaders.clear()
+                    val stream = video.copy(
+                        url = "http://www.site.test:${origin.url.substringAfterLast(':')}/f",
+                        contentLength = data.size.toLong(),
+                        headers = mapOf("Cookie" to "raw=leak", "Authorization" to "Bearer secret", "X-Custom" to "private"),
+                        cookies = cookies
+                    )
+                    runBlocking {
+                        withTimeout(10_000) {
+                            FastDownloader("unused", "", loopbackClient())
+                                .transfer(FastPlan.Video(output, stream, null, false, info), temp.newFolder(name)) {}
+                        }
+                    }
+                    cdnHeaders.toList().also { all ->
+                        assertTrue(all.isNotEmpty())
+                        assertTrue("Private headers crossed origins: $all", all.none { "authorization" in it || "x-custom" in it })
+                    }
+                }
+
+            val jar = listOf(
+                Cookie.Builder().name("tok").value("1").domain("site.test").path("/").build(),
+                Cookie.Builder().name("host").value("no").hostOnlyDomain("www.site.test").path("/").build()
+            )
+            assertTrue(fetch("cookie-subdomain", "cdn.site.test", jar).all { it["cookie"] == "tok=1" })
+            assertTrue(fetch("cookie-foreign", "cdn.other.test", jar).none { "cookie" in it })
+            assertTrue(fetch("cookie-raw", "cdn.site.test", emptyList()).none { "cookie" in it })
+        }
+    }
+
     private fun findExecutableOnPath(name: String): String? {
         val isWindows = System.getProperty("os.name").orEmpty().lowercase().contains("win")
         val candidates = if (isWindows) listOf("$name.exe", name) else listOf(name)
@@ -2733,8 +2993,26 @@ class FastDownloaderTest {
         info
     )
 
-    private fun urlHash(url: String): String =
-        sha256(url.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    private fun hex(text: String): String =
+        sha256(text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+
+    private fun metaText(total: Int, url: String, etag: String?): String {
+        val parsed = url.toHttpUrl()
+        val origin = hex("${parsed.scheme}://${parsed.host}:${parsed.port}")
+        return "v3\ntotal=$total\nurlHash=${hex(url)}\norigin=$origin\nresource=${hex(parsed.encodedPath)}\n" +
+            etag?.let { "etag=$it\n" }.orEmpty()
+    }
+
+    /** Resolves every host to loopback, and fails lookups while [offline] as a phone without a network does. */
+    private fun loopbackClient(offline: () -> Boolean = { false }): OkHttpClient = OkHttpClient.Builder()
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .dns(object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                if (offline()) throw UnknownHostException("offline")
+                return listOf(InetAddress.getByName("127.0.0.1"))
+            }
+        })
+        .build()
 
     private fun sha256(file: File): ByteArray {
         val digest = MessageDigest.getInstance("SHA-256")
@@ -2753,6 +3031,7 @@ class FastDownloaderTest {
 
     private class FlexRequest(
         val path: String,
+        val query: String,
         val range: IntRange,
         val headers: Map<String, String>,
         val activeConcurrent: Int,
@@ -2797,8 +3076,10 @@ class FastDownloaderTest {
             return keepAlive
         }
 
-        fun sendPacedRange(payload: ByteArray, start: Int, end: Int, bytesPerSec: Long, etag: String? = null): Boolean {
-            sendHeaders(206, start, end, payload.size, keepAlive = true, etag = etag)
+        fun sendPacedRange(
+            payload: ByteArray, start: Int, end: Int, bytesPerSec: Long, etag: String? = null, lastModified: String? = null
+        ): Boolean {
+            sendHeaders(206, start, end, payload.size, keepAlive = true, etag = etag, lastModified = lastModified)
             val slice = 32 * 1024
             var offset = start
             var nextNs = System.nanoTime()
@@ -2839,7 +3120,7 @@ class FastDownloaderTest {
         }
     }
 
-    private data class RecordedFlexRequest(val path: String, val range: IntRange)
+    private data class RecordedFlexRequest(val path: String, val range: IntRange, val query: String)
 
     private class FlexibleRangeServer(
         private val data: Map<String, ByteArray>,
@@ -2880,6 +3161,7 @@ class FastDownloaderTest {
                         val parts = reqLine.split(' ')
                         if (parts.size < 2) return
                         val path = parts[1].substringBefore('?')
+                        val query = parts[1].substringAfter('?', "")
                         val headers = HashMap<String, String>()
                         while (true) {
                             val line = readLine(input) ?: return
@@ -2898,11 +3180,11 @@ class FastDownloaderTest {
                             val defaultSize = data.values.firstOrNull()?.size ?: 1
                             0 until defaultSize
                         }
-                        requests.add(RecordedFlexRequest(path, range))
+                        requests.add(RecordedFlexRequest(path, range, query))
                         val nowConcurrent = activeConcurrent.incrementAndGet()
                         peakConcurrent.accumulateAndGet(nowConcurrent, ::maxOf)
                         val keep = try {
-                            handler(FlexRequest(path, range, headers, nowConcurrent, sock, input, output))
+                            handler(FlexRequest(path, query, range, headers, nowConcurrent, sock, input, output))
                         } catch (_: IOException) {
                             return
                         } finally {
@@ -2930,11 +3212,15 @@ class FastDownloaderTest {
             }
         }
 
-        override fun close() {
-            serverSocket.close()
+        fun dropConnections() {
             for (sock in openSockets) {
                 val _ = runCatching { sock.close() }
             }
+        }
+
+        override fun close() {
+            serverSocket.close()
+            dropConnections()
             pool.shutdownNow()
             pool.awaitTermination(5, TimeUnit.SECONDS)
         }

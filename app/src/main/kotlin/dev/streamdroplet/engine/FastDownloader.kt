@@ -58,6 +58,9 @@ import okhttp3.Response
 
 internal class FastFallbackException(message: String, val httpStatus: Int? = null) : Exception(message)
 
+/** The network or server stayed unusable for the whole retry window. The bytes on disk are still good for a resume. */
+internal class TransferInterruptedException(cause: IOException) : IOException(cause.message, cause)
+
 private class RepresentationMismatchException(val formatId: String) : Exception("Representation mismatch for stream $formatId")
 
 private class UnverifiableRepresentationException(val formatId: String) : Exception("Unverifiable representation for stream $formatId")
@@ -77,8 +80,21 @@ private val transportHeaders = setOf(
     "host", "connection", "content-length", "transfer-encoding"
 )
 
-private fun resourceKeyHash(url: HttpUrl): String =
-    sha256Hex("${url.scheme.lowercase()}://${url.host.lowercase()}:${url.port}${url.encodedPath}")
+/**
+ * Names the file behind a URL. Signatures and expiry change on every extraction, so only the path counts. YouTube serves
+ * every file from one path on interchangeable hosts and names the file in the query, so [origin] is null there.
+ */
+private data class ResourceId(val origin: String?, val key: String)
+
+private val youtubeIdentityParams = listOf("itag", "lmt", "clen")
+
+private fun resourceIdOf(url: HttpUrl): ResourceId {
+    if (url.host.endsWith(".googlevideo.com") && youtubeIdentityParams.all { url.queryParameter(it) != null }) {
+        val identity = (youtubeIdentityParams + "xtags").joinToString("&") { "$it=${url.queryParameter(it).orEmpty()}" }
+        return ResourceId(origin = null, key = sha256Hex("googlevideo.com${url.encodedPath}?$identity"))
+    }
+    return ResourceId(sha256Hex("${url.scheme}://${url.host}:${url.port}"), sha256Hex(url.encodedPath))
+}
 
 private fun sha256Hex(value: String): String =
     MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
@@ -480,6 +496,7 @@ internal class FastDownloader(
     private val ffmpegLibPath: String,
     private val client: OkHttpClient = defaultClient,
     private val maxWorkers: Int = MAX_WORKERS,
+    private val retryWindowMs: Long = RETRY_WINDOW_MS,
     private val openSidecar: (File) -> OutputStream = { FileOutputStream(it, true) }
 ) {
     init {
@@ -557,6 +574,9 @@ internal class FastDownloader(
                 }
             }
         } catch (error: CancellationException) {
+            discardUnfinishedMux(staged)
+            throw error
+        } catch (error: TransferInterruptedException) {
             discardUnfinishedMux(staged)
             throw error
         } catch (error: Exception) {
@@ -779,11 +799,10 @@ internal class FastDownloader(
                 streams.add(openStreamContext(progress, fastDir, reporter, forceReset, singleResponse))
             }
 
-            if (verifyIdentityOnResume) {
-                for (stream in streams) {
-                    if (stream.pendingSource.totalGroups == 0 && stream.progress.stream.formatId !in forceResetIds) {
-                        revalidateCompletedStream(stream)
-                    }
+            for (stream in streams) {
+                // A complete stream sends no range request that would check its identity against a new URL.
+                if (stream.pendingSource.totalGroups == 0 && (verifyIdentityOnResume || stream.resumedFromOtherUrl)) {
+                    revalidateCompletedStream(stream)
                 }
             }
 
@@ -897,15 +916,15 @@ internal class FastDownloader(
 
         var initialValidator: ValidatorState? = null
         if (completed.isNotEmpty()) {
-            val hasValidator = meta != null && (meta.strongEtag != null || meta.lastModified != null)
-            val urlMatches = meta != null && meta.urlHash == currentUrlHash
-            if (!hasValidator || !urlMatches) {
+            if (meta == null || (meta.strongEtag == null && meta.lastModified == null)) {
                 deleteStreamFiles(fastDir, id)
                 atomicWriteText(sidecar, "$expectedHeader\n")
                 completed = emptyList()
                 meta = null
             } else {
-                initialValidator = ValidatorState(meta.strongEtag, meta.lastModified, meta.resourceHash, persisted = true)
+                initialValidator = ValidatorState(
+                    meta.strongEtag, meta.lastModified, meta.resource, persisted = true, resumed = true
+                )
             }
         } else {
             metaFile.delete()
@@ -938,6 +957,7 @@ internal class FastDownloader(
                 initialChunks = initialChunks,
                 completed = completed,
                 initialValidator = initialValidator,
+                resumedFromOtherUrl = meta != null && meta.urlHash != currentUrlHash,
                 initialSingleResponseMode = singleResponseMode
             )
             stream.uncommittedGroups = stream.pendingSource.totalGroups
@@ -952,6 +972,8 @@ internal class FastDownloader(
 
     private suspend fun revalidateCompletedStream(stream: StreamContext) {
         var retryAttempt = 0
+        val startedNs = System.nanoTime()
+        fun windowSpent() = System.nanoTime() - startedNs >= retryWindowMs * 1_000_000L
         while (true) {
             currentCoroutineContext().ensureActive()
             val request = buildRangeRequest(stream.progress.stream, stream.originalUrl, stream.originalUrl, 0L, 0L)
@@ -982,9 +1004,7 @@ internal class FastDownloader(
                                 429, 503, in 500..599 -> {
                                     val retryAfterMs = parseRetryAfterMs(res.header("Retry-After"), maxMs = MAX_RETRY_AFTER_MS)
                                     call.cancel()
-                                    if (retryAttempt >= REVALIDATE_MAX_RETRIES) {
-                                        throw FastFallbackException("HTTP ${res.code}", res.code)
-                                    }
+                                    if (windowSpent()) throw TransferInterruptedException(IOException("HTTP ${res.code}"))
                                     return@runCatching computeBackoffMs(retryAttempt, retryAfterMs)
                                 }
                                 403 -> throw FastFallbackException("HTTP 403", 403)
@@ -998,7 +1018,7 @@ internal class FastDownloader(
                             stream.validateAndRecordValidator(
                                 parseStrongEtag(res.header("ETag")),
                                 parseLastModified(res.header("Last-Modified")),
-                                resourceKeyHash(res.request.url)
+                                resourceIdOf(res.request.url)
                             )
                             call.cancel()
                             null
@@ -1013,10 +1033,10 @@ internal class FastDownloader(
                 throw error
             } catch (error: RepresentationMismatchException) {
                 throw error
-            } catch (_: IOException) {
-                if (retryAttempt >= REVALIDATE_MAX_RETRIES) {
-                    throw FastFallbackException("Revalidation failed")
-                }
+            } catch (error: IOException) {
+                if (error is TransferInterruptedException) throw error
+                currentCoroutineContext().ensureActive()
+                if (windowSpent()) throw TransferInterruptedException(error)
                 computeBackoffMs(retryAttempt, retryAfterMs = null)
             }
             if (retryDelayMs == null) return
@@ -1032,10 +1052,11 @@ internal class FastDownloader(
         } catch (_: IOException) {
             return null
         }
-        if (lines.firstOrNull() != "v2") return null
+        if (lines.firstOrNull() != "v3") return null
         var total: Long? = null
         var urlHash: String? = null
-        var resourceHash: String? = null
+        var origin: String? = null
+        var resourceKey: String? = null
         var etag: String? = null
         var lastModified: String? = null
         for (line in lines.drop(1)) {
@@ -1046,13 +1067,14 @@ internal class FastDownloader(
             when (key) {
                 "total" -> total = value.toLongOrNull()
                 "urlHash" -> urlHash = value.takeIf { it.isNotEmpty() }
-                "resourceHash" -> resourceHash = value.takeIf { it.isNotEmpty() }
+                "origin" -> origin = value.takeIf { it.isNotEmpty() }
+                "resource" -> resourceKey = value.takeIf { it.isNotEmpty() }
                 "etag" -> etag = parseStrongEtag(value)
                 "lastModified" -> lastModified = parseLastModified(value)
             }
         }
-        if (total != expectedTotal || urlHash == null) return null
-        return StreamMeta(total, urlHash, resourceHash, etag, lastModified)
+        if (total != expectedTotal || urlHash == null || resourceKey == null) return null
+        return StreamMeta(urlHash, ResourceId(origin, resourceKey), etag, lastModified)
     }
 
     private suspend fun runUnifiedTransfer(streams: List<StreamContext>, reporter: Reporter) = coroutineScope {
@@ -1180,16 +1202,19 @@ internal class FastDownloader(
             } catch (error: IOException) {
                 if (attempt.cancelledByScheduler || group.completed) return false
                 currentCoroutineContext().ensureActive()
-                if (!retriedUnpinned && requestUrl != stream.originalUrl) {
+                if (attempt.noteFailure()) retriedUnpinned = false
+                if (requestUrl != stream.originalUrl) {
                     stream.unpin(requestUrl)
-                    retriedUnpinned = true
-                    continue
+                    if (!retriedUnpinned) {
+                        retriedUnpinned = true
+                        continue
+                    }
                 }
                 scheduler.onConnectionError()
                 if (attempt.isHedge && attempt.retryAttempt >= HEDGE_MAX_RETRIES) {
                     if (scheduler.abandonHedgeIfNotSole(attempt, retryAfterMs = null)) return false
                 }
-                if (attempt.retryAttempt >= MAX_RETRIES || !scheduler.consumeRetryBudget()) throw error
+                if (attempt.failingForMs() >= retryWindowMs) throw TransferInterruptedException(error)
                 sleepBackoff(attempt, retryAfterMs = null)
                 continue
             } finally {
@@ -1202,6 +1227,7 @@ internal class FastDownloader(
                 }
                 HttpOutcome.CancelledByScheduler -> return false
                 is HttpOutcome.UnpinAndRetry -> {
+                    if (attempt.noteFailure()) retriedUnpinned = false
                     if (!retriedUnpinned && requestUrl != stream.originalUrl) {
                         stream.unpin(requestUrl)
                         retriedUnpinned = true
@@ -1212,23 +1238,25 @@ internal class FastDownloader(
                 is HttpOutcome.RateLimited -> {
                     scheduler.onRateLimit(stream, group, outcome.retryAfterMs)
                     if (attempt.cancelledByScheduler || group.completed) return false
+                    attempt.noteFailure()
                     if (scheduler.tryYieldOnRateLimit(attempt, outcome.retryAfterMs)) return true
                     if (attempt.isHedge && attempt.retryAttempt >= HEDGE_MAX_RETRIES) {
                         if (scheduler.abandonHedgeIfNotSole(attempt, outcome.retryAfterMs)) return false
                     }
-                    if (attempt.retryAttempt >= MAX_RETRIES || !scheduler.consumeRetryBudget()) {
-                        throw IOException("HTTP ${outcome.status}")
+                    if (attempt.failingForMs() >= retryWindowMs) {
+                        throw TransferInterruptedException(IOException("HTTP ${outcome.status}"))
                     }
                     sleepBackoff(attempt, outcome.retryAfterMs)
                 }
                 is HttpOutcome.TransientServerError -> {
                     scheduler.onConnectionError(stream, group, outcome.retryAfterMs)
                     if (attempt.cancelledByScheduler || group.completed) return false
+                    attempt.noteFailure()
                     if (attempt.isHedge && attempt.retryAttempt >= HEDGE_MAX_RETRIES) {
                         if (scheduler.abandonHedgeIfNotSole(attempt, outcome.retryAfterMs)) return false
                     }
-                    if (attempt.retryAttempt >= MAX_RETRIES || !scheduler.consumeRetryBudget()) {
-                        throw IOException("HTTP ${outcome.status}")
+                    if (attempt.failingForMs() >= retryWindowMs) {
+                        throw TransferInterruptedException(IOException("HTTP ${outcome.status}"))
                     }
                     sleepBackoff(attempt, outcome.retryAfterMs)
                 }
@@ -1274,6 +1302,8 @@ internal class FastDownloader(
                     add(lower)
                 }
             }
+            // The raw header is never sent beside a cookie jar, and the jar only adds cookies scoped to each hop's host.
+            if (needsCookieJar) remove("cookie")
         }
         val needsCrossOriginFilter = stream.headers.keys.any { it.lowercase() in headersToStripOnCrossOrigin }
         if (!needsCookieJar && !needsCrossOriginFilter) return client
@@ -1365,7 +1395,7 @@ internal class FastDownloader(
                                 stream.validateAndRecordValidator(
                                     parseStrongEtag(response.header("ETag")),
                                     parseLastModified(response.header("Last-Modified")),
-                                    resourceKeyHash(response.request.url)
+                                    resourceIdOf(response.request.url)
                                 )
                             } catch (error: Exception) {
                                 earlyClose = true
@@ -1393,7 +1423,7 @@ internal class FastDownloader(
                                 stream.validateAndRecordValidator(
                                     parseStrongEtag(response.header("ETag")),
                                     parseLastModified(response.header("Last-Modified")),
-                                    resourceKeyHash(response.request.url)
+                                    resourceIdOf(response.request.url)
                                 )
                             } catch (error: Exception) {
                                 earlyClose = true
@@ -1427,8 +1457,12 @@ internal class FastDownloader(
                         if (allowed > 0) {
                             ioByteBuffer.limit(allowed)
                             ioByteBuffer.position(0)
-                            while (ioByteBuffer.hasRemaining()) {
-                                stream.channel.write(ioByteBuffer, writeOffset + ioByteBuffer.position())
+                            try {
+                                while (ioByteBuffer.hasRemaining()) {
+                                    stream.channel.write(ioByteBuffer, writeOffset + ioByteBuffer.position())
+                                }
+                            } catch (io: IOException) {
+                                throw StorageWriteException(io)
                             }
                             writeOffset += allowed
                             val reportableOffset = if (holdLastByte && writeOffset > limitEnd) limitEnd else writeOffset
@@ -1614,9 +1648,8 @@ internal class FastDownloader(
     }
 
     private data class StreamMeta(
-        val total: Long,
         val urlHash: String,
-        val resourceHash: String?,
+        val resource: ResourceId,
         val strongEtag: String?,
         val lastModified: String?
     )
@@ -1624,8 +1657,9 @@ internal class FastDownloader(
     private data class ValidatorState(
         val strongEtag: String?,
         val lastModified: String?,
-        val resourceHash: String?,
-        val persisted: Boolean
+        val resource: ResourceId,
+        val persisted: Boolean,
+        val resumed: Boolean = false
     )
 
     private class PendingChunkSource(
@@ -1691,6 +1725,7 @@ internal class FastDownloader(
         initialChunks: List<LongRange>,
         completed: List<LongRange>,
         initialValidator: ValidatorState?,
+        val resumedFromOtherUrl: Boolean,
         initialSingleResponseMode: Boolean
     ) {
         val sidecarLock = Any()
@@ -1716,9 +1751,14 @@ internal class FastDownloader(
             state: ValidatorState,
             respStrongEtag: String?,
             respLastModified: String?,
-            respResourceHash: String
+            respResource: ResourceId
         ): Boolean {
-            if (state.resourceHash != null && state.resourceHash != respResourceHash) return false
+            if (state.resource.key != respResource.key) return false
+            if (state.resource.origin != respResource.origin) {
+                // A weak or lone validator can collide between unrelated servers, so a mirror has to match on both.
+                return state.strongEtag != null && state.lastModified != null &&
+                    respStrongEtag == state.strongEtag && respLastModified == state.lastModified
+            }
             return when {
                 state.strongEtag != null ->
                     respStrongEtag == state.strongEtag &&
@@ -1729,22 +1769,24 @@ internal class FastDownloader(
             }
         }
 
+        /** Within one transfer, a URL that names several files needs one uninterrupted response. A stale resume just restarts. */
+        private fun mismatch(state: ValidatorState, respResource: ResourceId): Exception =
+            if (!state.resumed && state.resource != respResource) {
+                UnverifiableRepresentationException(progress.stream.formatId)
+            } else {
+                RepresentationMismatchException(progress.stream.formatId)
+            }
+
         fun validateAndRecordValidator(
             respStrongEtag: String?,
             respLastModified: String?,
-            respResourceHash: String
+            respResource: ResourceId
         ) {
             if (singleResponseMode) return
             val hasValidator = respStrongEtag != null || respLastModified != null
             val fast = validator
             if (fast != null && fast.persisted) {
-                if (!validatorMatches(fast, respStrongEtag, respLastModified, respResourceHash)) {
-                    throw if (fast.resourceHash != null && fast.resourceHash != respResourceHash) {
-                        UnverifiableRepresentationException(progress.stream.formatId)
-                    } else {
-                        RepresentationMismatchException(progress.stream.formatId)
-                    }
-                }
+                if (!validatorMatches(fast, respStrongEtag, respLastModified, respResource)) throw mismatch(fast, respResource)
                 return
             }
             synchronized(sidecarLock) {
@@ -1760,25 +1802,22 @@ internal class FastDownloader(
                     return
                 }
                 val stateToPersist = if (current == null) {
-                    val created = ValidatorState(respStrongEtag, respLastModified, respResourceHash, persisted = false)
+                    val created = ValidatorState(respStrongEtag, respLastModified, respResource, persisted = false)
                     validator = created
                     created
                 } else {
-                    if (!validatorMatches(current, respStrongEtag, respLastModified, respResourceHash)) {
-                        throw if (current.resourceHash != null && current.resourceHash != respResourceHash) {
-                            UnverifiableRepresentationException(progress.stream.formatId)
-                        } else {
-                            RepresentationMismatchException(progress.stream.formatId)
-                        }
+                    if (!validatorMatches(current, respStrongEtag, respLastModified, respResource)) {
+                        throw mismatch(current, respResource)
                     }
                     if (current.persisted) return
                     current
                 }
                 val text = buildString {
-                    append("v2\n")
+                    append("v3\n")
                     append("total=").append(progress.total).append('\n')
                     append("urlHash=").append(urlHash).append('\n')
-                    if (stateToPersist.resourceHash != null) append("resourceHash=").append(stateToPersist.resourceHash).append('\n')
+                    if (stateToPersist.resource.origin != null) append("origin=").append(stateToPersist.resource.origin).append('\n')
+                    append("resource=").append(stateToPersist.resource.key).append('\n')
                     if (stateToPersist.strongEtag != null) append("etag=").append(stateToPersist.strongEtag).append('\n')
                     if (stateToPersist.lastModified != null) append("lastModified=").append(stateToPersist.lastModified).append('\n')
                 }
@@ -1815,6 +1854,7 @@ internal class FastDownloader(
         val parentOriginalChunkIndex: Int? = null
     ) {
         @Volatile var reportedUpTo: Long = start
+        var savedUpTo: Long = start
         @Volatile var completed: Boolean = false
         var hedged: Boolean = false
         var notBeforeNs: Long = 0L
@@ -1835,8 +1875,22 @@ internal class FastDownloader(
         @Volatile var inBackoff: Boolean = false
         var confirmedRange: Boolean = false
         var retryAttempt: Int = 0
+        private var failingSinceNs: Long = 0L
+        private var failureOffset: Long = 0L
         val cancelSignal = CompletableDeferred<Unit>()
         private var activeCall: Call? = null
+
+        /** Starts a new failure streak, and returns true, when the range has gained real bytes since the last one began. */
+        fun noteFailure(): Boolean {
+            val offset = group.reportedUpTo
+            if (failingSinceNs != 0L && offset - failureOffset < RETRY_RESET_BYTES) return false
+            failingSinceNs = System.nanoTime()
+            failureOffset = offset
+            retryAttempt = 0
+            return true
+        }
+
+        fun failingForMs(): Long = (System.nanoTime() - failingSinceNs) / 1_000_000L
 
         fun attachCall(call: Call): Boolean = synchronized(this) {
             if (cancelledByScheduler) {
@@ -1892,7 +1946,6 @@ internal class FastDownloader(
         private val totalTransferBytes = AtomicLong()
         private val observedNetworkBytes = LongAdder()
         private val firstByteNs = AtomicLong(0L)
-        private val remainingRetryBudget = AtomicLong(minOf(MAX_TRANSFER_RETRIES.toLong(), maxOf(MIN_TRANSFER_RETRIES.toLong(), totalInitialGroups.toLong() * 2L)))
 
         private val desiredInitial = if (streams.size > 1) INITIAL_WORKERS_WITH_AUDIO else INITIAL_WORKERS_VIDEO_ONLY
         private val initialTarget = minOf(minOf(desiredInitial, maxWorkers), totalInitialGroups)
@@ -2005,8 +2058,6 @@ internal class FastDownloader(
             }
         }
 
-        fun consumeRetryBudget(): Boolean = remainingRetryBudget.getAndDecrement() > 0L
-
         fun onWorkerAborted() {
             synchronized(lock) {
                 if (activeWorkers > 0) activeWorkers--
@@ -2082,7 +2133,9 @@ internal class FastDownloader(
             val due = synchronized(lock) {
                 if (failed) return
                 streams.filter {
-                    it.pendingCommits.isNotEmpty() && nowNs - it.lastCheckpointNs >= CHECKPOINT_INTERVAL_NS
+                    val ageNs = nowNs - it.lastCheckpointNs
+                    (it.pendingCommits.isNotEmpty() && ageNs >= CHECKPOINT_INTERVAL_NS) ||
+                        (ageNs >= PARTIAL_CHECKPOINT_INTERVAL_NS && unsavedPartialsLocked(it).isNotEmpty())
                 }
             }
             for (stream in due) flushStreamCommits(stream)
@@ -2094,11 +2147,24 @@ internal class FastDownloader(
             }
         }
 
+        /** Unfinished ranges with enough new bytes on disk that a resume should not fetch them again. */
+        private fun unsavedPartialsLocked(stream: StreamContext): List<RangeGroup> {
+            if (stream.singleResponseMode || !stream.hasConfirmedValidator()) return emptyList()
+            return (activeGroups + pendingQueue).filter {
+                it.stream === stream && it.reportedUpTo - it.savedUpTo >= PARTIAL_CHECKPOINT_MIN_BYTES
+            }
+        }
+
         private fun flushStreamCommits(stream: StreamContext, notifyCompletion: Boolean = true) {
             val batch: List<CommitRecord>
+            val partials = ArrayList<LongRange>()
             synchronized(stream.sidecarLock) {
                 batch = synchronized(lock) {
-                    if (stream.pendingCommits.isEmpty()) return
+                    for (group in unsavedPartialsLocked(stream)) {
+                        partials.add(group.start until group.reportedUpTo)
+                        group.savedUpTo = group.reportedUpTo
+                    }
+                    if (stream.pendingCommits.isEmpty() && partials.isEmpty()) return
                     val copy = ArrayList(stream.pendingCommits)
                     stream.pendingCommits.clear()
                     stream.pendingCommitBytes = 0L
@@ -2110,6 +2176,7 @@ internal class FastDownloader(
                         if (rec.chunkIndex != null) append(rec.chunkIndex).append('\n')
                         else append(rec.start).append('-').append(rec.end).append('\n')
                     }
+                    for (range in partials) append(range.first).append('-').append(range.last).append('\n')
                 }
                 try {
                     stream.channel.force(false)
@@ -2538,6 +2605,8 @@ internal class FastDownloader(
         const val FLUSH_INTERVAL_NS = 250_000_000L
         const val CHECKPOINT_MAX_BYTES = 64L shl 20
         const val CHECKPOINT_INTERVAL_NS = 500_000_000L
+        const val PARTIAL_CHECKPOINT_INTERVAL_NS = 2_000_000_000L
+        const val PARTIAL_CHECKPOINT_MIN_BYTES = 256L * 1024
 
         const val INITIAL_WORKERS_VIDEO_ONLY = 6
         const val INITIAL_WORKERS_WITH_AUDIO = 8
@@ -2568,11 +2637,9 @@ internal class FastDownloader(
         const val PROBE_REVERT_RATIO = 0.90
         const val RATE_LIMIT_COOLDOWN_NS = 500_000_000L
 
-        const val MAX_RETRIES = 8
+        const val RETRY_WINDOW_MS = 600_000L
+        const val RETRY_RESET_BYTES = 64L * 1024
         const val HEDGE_MAX_RETRIES = 3
-        const val REVALIDATE_MAX_RETRIES = 3
-        const val MIN_TRANSFER_RETRIES = 16
-        const val MAX_TRANSFER_RETRIES = 64
         const val INITIAL_BACKOFF_MS = 250L
         const val MAX_BACKOFF_MS = 10_000L
         const val MAX_RETRY_AFTER_MS = 15_000L
