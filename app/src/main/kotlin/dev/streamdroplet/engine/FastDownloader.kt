@@ -514,14 +514,11 @@ internal class FastDownloader(
         try {
             when (plan) {
                 is FastPlan.Video -> {
-                    var activePlan = plan
-                    val (video, audio) = try {
-                        transfer(activePlan, fastDir, emitLine = emitLine)
-                    } catch (error: FastFallbackException) {
-                        if (error.httpStatus != 403 || onForbiddenRefresh == null) throw error
-                        val refreshed = onForbiddenRefresh() as? FastPlan.Video ?: throw error
-                        activePlan = refreshed
-                        transfer(activePlan, fastDir, verifyIdentityOnResume = true, emitLine = emitLine)
+                    var activePlan: FastPlan.Video = plan
+                    val (video, audio) = retryingForbidden(
+                        refresh = onForbiddenRefresh?.let { { (it() as? FastPlan.Video)?.also { fresh -> activePlan = fresh } != null } }
+                    ) { refreshed ->
+                        transfer(activePlan, fastDir, verifyIdentityOnResume = refreshed, emitLine = emitLine)
                     }
                     val container = activePlan.output.container
                     val title = activePlan.info.title ?: spec.title
@@ -542,14 +539,11 @@ internal class FastDownloader(
                     File(spec.workDir, "playlist-index.txt").writeText("NA\n")
                 }
                 is FastPlan.Audio -> {
-                    var activePlan = plan
-                    val (audio, cover) = try {
-                        transfer(activePlan, fastDir, emitLine = emitLine)
-                    } catch (error: FastFallbackException) {
-                        if (error.httpStatus != 403 || onForbiddenRefresh == null) throw error
-                        val refreshed = onForbiddenRefresh() as? FastPlan.Audio ?: throw error
-                        activePlan = refreshed
-                        transfer(activePlan, fastDir, verifyIdentityOnResume = true, emitLine = emitLine)
+                    var activePlan: FastPlan.Audio = plan
+                    val (audio, cover) = retryingForbidden(
+                        refresh = onForbiddenRefresh?.let { { (it() as? FastPlan.Audio)?.also { fresh -> activePlan = fresh } != null } }
+                    ) { refreshed ->
+                        transfer(activePlan, fastDir, verifyIdentityOnResume = refreshed, emitLine = emitLine)
                     }
                     val format = activePlan.output.format
                     val title = activePlan.info.title ?: spec.title
@@ -582,6 +576,23 @@ internal class FastDownloader(
         } catch (error: Exception) {
             discardFastState(fastDir)
             throw error
+        }
+    }
+
+    /** YouTube refuses about a third of new visitor tokens partway into a file, so one fresh token is often not enough. */
+    private suspend fun <T> retryingForbidden(
+        refresh: (suspend () -> Boolean)?,
+        transfer: suspend (refreshed: Boolean) -> T
+    ): T {
+        var refreshes = 0
+        while (true) {
+            try {
+                return transfer(refreshes > 0)
+            } catch (error: FastFallbackException) {
+                if (error.httpStatus != 403 || refresh == null || refreshes == MAX_FORBIDDEN_REFRESHES) throw error
+                if (!refresh()) throw TransferInterruptedException(IOException("HTTP 403 and no fresh URL", error))
+                refreshes++
+            }
         }
     }
 
@@ -743,7 +754,7 @@ internal class FastDownloader(
         coroutineScope {
             fastDir.mkdirs()
             val coverJob = plan.coverUrl?.let { url ->
-                async(Dispatchers.IO) { downloadCover(url, File(fastDir, "cover.img")) }
+                async(Dispatchers.IO) { coverFile(url, File(fastDir, "cover.img")) }
             }
             val audioFile = transferStreams(listOf(plan.audio), fastDir, verifyIdentityOnResume, emitLine).single()
             val coverFile = coverJob?.await()
@@ -826,6 +837,22 @@ internal class FastDownloader(
         File(fastDir, "stream-$formatId.meta.tmp").delete()
     }
 
+    /** A network fault on the small cover must not cost the audio already on disk, so it retries and never discards state. */
+    private suspend fun coverFile(coverUrl: String, dest: File): File {
+        if (dest.isFile && dest.length() > 0L) return dest
+        val startedNs = System.nanoTime()
+        var attempt = 0
+        while (true) {
+            try {
+                return downloadCover(coverUrl, dest)
+            } catch (error: IOException) {
+                val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+                if (elapsedMs >= minOf(retryWindowMs, COVER_RETRY_WINDOW_MS)) throw TransferInterruptedException(error)
+                delay(computeBackoffMs(attempt++, retryAfterMs = null))
+            }
+        }
+    }
+
     private suspend fun downloadCover(coverUrl: String, dest: File): File {
         val httpUrl = coverUrl.toHttpUrlOrNull() ?: throw FastFallbackException("Cover download failed")
         val request = Request.Builder().url(httpUrl).build()
@@ -881,10 +908,10 @@ internal class FastDownloader(
         } catch (error: FastFallbackException) {
             tmp.delete()
             throw error
-        } catch (_: IOException) {
+        } catch (error: IOException) {
             tmp.delete()
             currentCoroutineContext().ensureActive()
-            throw FastFallbackException("Cover download failed")
+            throw error
         }
     }
 
@@ -1495,7 +1522,12 @@ internal class FastDownloader(
                             break
                         }
                         val maxRead = minOf((ioBuffer.size - buffered).toLong(), remaining).toInt()
-                        val count = source.read(ioBuffer, buffered, maxRead)
+                        val count = try {
+                            source.read(ioBuffer, buffered, maxRead)
+                        } catch (error: IOException) {
+                            if (!attempt.cancelledByScheduler && !group.completed) flushBuffer(group.end, holdLastByte = true)
+                            throw error
+                        }
                         if (count < 0) {
                             val latestEnd = group.end
                             val shrunk = latestEnd < reqEnd
@@ -2639,7 +2671,9 @@ internal class FastDownloader(
 
         const val RETRY_WINDOW_MS = 600_000L
         const val RETRY_RESET_BYTES = 64L * 1024
+        const val COVER_RETRY_WINDOW_MS = 60_000L
         const val HEDGE_MAX_RETRIES = 3
+        const val MAX_FORBIDDEN_REFRESHES = 4
         const val INITIAL_BACKOFF_MS = 250L
         const val MAX_BACKOFF_MS = 10_000L
         const val MAX_RETRY_AFTER_MS = 15_000L

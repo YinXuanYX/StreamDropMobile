@@ -7,6 +7,7 @@ import android.content.pm.ServiceInfo
 import android.os.IBinder
 import android.os.StatFs
 import android.os.SystemClock
+import android.system.Os
 import android.util.Log
 import dev.streamdroplet.data.JobEntity
 import dev.streamdroplet.data.appSettings
@@ -342,9 +343,14 @@ internal class DownloadService : Service() {
      */
     private fun spaceShortfall(job: JobEntity, workDir: File): String? {
         val expected = job.bytesTotal?.takeIf { it > 0 }?.let { it + it / 10 } ?: UNKNOWN_SIZE_BYTES
-        val needed = (expected - (job.bytesDone ?: 0)).coerceAtLeast(0)
+        val needed = (expected - maxOf(job.bytesDone ?: 0, allocatedBytes(File(workDir, "tmp/sd-fast")))).coerceAtLeast(0)
         val free = StatFs(checkNotNull(workDir.parentFile).path).availableBytes
         return if (free < needed) "Not enough free space: $free bytes free, $needed bytes needed" else null
+    }
+
+    /** The .part files are sparse, so their length says nothing about the space they already use. */
+    private fun allocatedBytes(dir: File): Long = dir.listFiles().orEmpty().sumOf { file ->
+        runCatching { Os.stat(file.path).st_blocks * 512L }.getOrDefault(0L)
     }
 
     private suspend fun runEngine(download: ActiveDownload, request: DownloadRequest, workDir: File) {

@@ -504,7 +504,15 @@ class FastDownloaderTest {
             val (picture, sound) = transfer(server, withAudio = true) { lines.add(it) }
             assertArrayEquals(sha256(data.getValue("137")), sha256(picture.readBytes()))
             assertArrayEquals(sha256(data.getValue("140")), sha256(requireNotNull(sound).readBytes()))
-            assertEquals(8, server.requests.size)
+            val planned = data.flatMap { (id, bytes) ->
+                planInitialSegments(bytes.size.toLong()).map { id to it.first.toInt()..it.last.toInt() }
+            }
+            val requested = server.requests.map { it.id to it.range }
+            assertEquals(8, planned.size)
+            assertEquals("Every planned range goes out at once", planned.toSet(), requested.take(8).toSet())
+            assertTrue("A slow machine may only split planned ranges: $requested", requested.drop(8).all { (id, range) ->
+                planned.any { (plannedId, whole) -> id == plannedId && range.first in whole && range.last in whole }
+            })
             assertTrue(server.requests.all { it.headers["accept-encoding"] == "identity" && it.headers["x-test"] == "private-value" })
             assertTrue(lines.none { "secret" in it || "private-value" in it || "http" in it })
             val events = lines.map { Progress.parse(it) as ProgressLine.Download }
@@ -1144,7 +1152,7 @@ class FastDownloaderTest {
         }
     }
 
-    @Test fun downloadForbiddenRefreshRetriesAtMostOnceAndDiscardsFastDirOnFailure() {
+    @Test fun downloadForbiddenRefreshIsBoundedAndDiscardsFastDirOnFailure() {
         val data = Random(19).nextBytes(4096)
 
         run {
@@ -1152,7 +1160,7 @@ class FastDownloaderTest {
             val spec = DownloadSpec(request.source.input, emptyList(), "refresh-null", work, File(work, "job.log"), request)
             val refreshCalls = AtomicInteger()
             RangeServer(mapOf("137" to data)) { 403 }.use { server ->
-                val error = assertThrows(FastFallbackException::class.java) {
+                assertThrows(TransferInterruptedException::class.java) {
                     runBlocking {
                         withTimeout(5_000) {
                             downloader.download(plan(server), spec, onForbiddenRefresh = {
@@ -1162,9 +1170,8 @@ class FastDownloaderTest {
                         }
                     }
                 }
-                assertEquals(403, error.httpStatus)
                 assertEquals(1, refreshCalls.get())
-                assertFalse(File(work, "tmp/sd-fast").exists())
+                assertTrue("A refresh that cannot run says nothing about the saved bytes", File(work, "tmp/sd-fast").exists())
             }
         }
 
@@ -1185,9 +1192,36 @@ class FastDownloaderTest {
                     }
                 }
                 assertEquals(403, error.httpStatus)
-                assertEquals(1, refreshCalls.get())
-                assertEquals(2, server.requests.size)
+                assertEquals(4, refreshCalls.get())
+                assertEquals(5, server.requests.size)
                 assertFalse(File(work, "tmp/sd-fast").exists())
+            }
+        }
+
+        run {
+            val work = temp.newFolder("refresh-second-token")
+            val spec = DownloadSpec(
+                request.source.input, emptyList(), "refresh-second", work, File(work, "job.log"),
+                request.copy(streams = StreamPick("137", null, false), embedMetadata = false)
+            )
+            val refreshCalls = AtomicInteger()
+            FlexibleRangeServer(mapOf("137" to data)) { req ->
+                if (req.query == "sig=2") {
+                    req.sendFullRange(206, data, req.range.first, req.range.last, keepAlive = true, etag = "\"v1\"")
+                } else {
+                    req.sendEmptyStatus(403, keepAlive = false)
+                }
+            }.use { server ->
+                val muxing = FastDownloader(createFakeMuxScript().absolutePath, "", loopbackClient())
+                runBlocking {
+                    withTimeout(10_000) {
+                        muxing.download(planForUrl("${server.url}/137?sig=0", data.size.toLong()), spec, onForbiddenRefresh = {
+                            planForUrl("${server.url}/137?sig=${refreshCalls.incrementAndGet()}", data.size.toLong())
+                        }) {}
+                    }
+                }
+                assertEquals("A refused replacement token must be replaced too", 2, refreshCalls.get())
+                assertArrayEquals(sha256(data), sha256(File(File(work, "outputs.txt").readText().trim())))
             }
         }
 
@@ -1457,6 +1491,65 @@ class FastDownloaderTest {
             assertTrue("Expected extracted audio file at $outputPath", outputFile.isFile)
             assertArrayEquals(sha256(audioBytes), sha256(outputFile))
             assertEquals("NA", File(work, "playlist-index.txt").readText().trim())
+        }
+    }
+
+    @Test fun coverNetworkFaultRetriesAndNeverDiscardsAudio() {
+        val total = 2 shl 20
+        val audioBytes = Random(71).nextBytes(total)
+        val coverBytes = Random(72).nextBytes(8_192)
+        for (recovers in listOf(true, false)) {
+            val work = temp.newFolder("cover-blip-$recovers")
+            val coverHits = AtomicInteger()
+            val spec = DownloadSpec(
+                request.source.input, emptyList(), "cover-blip-$recovers", work, File(work, "job.log"),
+                request.copy(output = OutputChoice.Audio(AudioFormat.M4A, null), embedCover = true)
+            )
+            FlexibleRangeServer(mapOf("140" to audioBytes)) { req ->
+                when {
+                    req.path == "/140" ->
+                        req.sendFullRange(206, audioBytes, req.range.first, req.range.last, keepAlive = true, etag = "\"a1\"")
+                    recovers && coverHits.incrementAndGet() > 2 ->
+                        req.sendFullRange(200, coverBytes, 0, coverBytes.size - 1, keepAlive = true)
+                    else -> false
+                }
+            }.use { server ->
+                val plan = FastPlan.Audio(
+                    OutputChoice.Audio(AudioFormat.M4A, null),
+                    audio.copy(url = "${server.url}/140", contentLength = total.toLong(), headers = emptyMap()),
+                    "${server.url}/cover.jpg",
+                    info
+                )
+                val copied = File(work, "copied-cover.img")
+                val dl = FastDownloader(createFakeAudioMuxScript(copied).absolutePath, "", loopbackClient(), retryWindowMs = 1_500L)
+                fun download() = runBlocking { withTimeout(15_000) { dl.download(plan, spec) {} } }
+                if (recovers) {
+                    download()
+                    assertArrayEquals(sha256(coverBytes), sha256(copied))
+                } else {
+                    assertThrows(TransferInterruptedException::class.java) { download() }
+                    val saved = File(work, "tmp/sd-fast/stream-140.chunks").readLines().drop(1)
+                    assertTrue("Finished audio must survive a cover fault: $saved", saved.containsAll(listOf("0", "1")))
+                }
+            }
+        }
+    }
+
+    @Test fun shortLivedConnectionsStillMakeProgress() {
+        val total = 2 shl 20
+        val data = Random(73).nextBytes(total)
+        FlexibleRangeServer(mapOf("137" to data)) { req ->
+            val sent = minOf(100_000, req.range.last - req.range.first + 1)
+            req.sendHeaders(206, req.range.first, req.range.last, total, keepAlive = false, etag = "\"v1\"")
+            req.output.write(data, req.range.first, sent)
+            req.output.flush()
+            false
+        }.use { server ->
+            val dl = FastDownloader("unused", "", loopbackClient(), retryWindowMs = 3_000L)
+            val (file, _) = runBlocking {
+                withTimeout(25_000) { dl.transfer(planForUrl("${server.url}/137", total.toLong()), temp.newFolder("short-lived")) {} }
+            }
+            assertArrayEquals(sha256(data), sha256(file))
         }
     }
 
